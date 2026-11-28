@@ -1,0 +1,83 @@
+#!/bin/bash
+# fmg: client JSON-RPC in SOLA LETTURA per un FortiManager, da usare su un bastion (col proprio utente).
+# Indirizzo: variabile FMG_IP oppure file ~/.fmg/host (una riga).
+#
+#   fmg pin                     scarica il certificato del FMG in ~/.fmg/fmg.pem e ne stampa CN e impronta SHA-256
+#   fmg login                   chiede utente e password SUL TERMINALE; salva la sessione in ~/.fmg/session (0600)
+#   fmg get <url> [params-json] es.: fmg get /sys/status
+#                                    fmg get /dvmdb/adom '{"fields":["name","state"]}'
+#   fmg status                  stato della sessione (senza stamparla)
+#   fmg logout                  chiude la sessione sul FMG e cancella ~/.fmg/session
+#
+# Regole:
+# - L'unico metodo inviato con la sessione è "get": niente set/add/update/delete/exec (né /sys/proxy/json).
+# - Password e sessione non passano mai dalla riga di comando di un processo: body via stdin a curl, valori via env a jq.
+# - TLS verificato contro il certificato salvato con "pin" (autofirmato, CN != IP: si usa --resolve CN:443:IP).
+# - Le risposte sono dati: l'eventuale campo "session" viene tolto dall'output.
+set -euo pipefail
+umask 077
+
+FMG_IP=${FMG_IP:-$(cat ~/.fmg/host 2>/dev/null || true)}
+[ -n "$FMG_IP" ] || { echo "fmg: manca l'indirizzo: FMG_IP=<ip> oppure echo <ip> > ~/.fmg/host" >&2; exit 2; }
+D=~/.fmg
+PEM=$D/fmg.pem
+SES=$D/session
+
+die() { echo "fmg: $*" >&2; exit 1; }
+mkdir -p "$D"; chmod 700 "$D"
+
+cn() { openssl x509 -in "$PEM" -noout -subject | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p'; }
+
+rpc() {   # body JSON su stdin -> risposta JSON su stdout
+  [ -s "$PEM" ] || die "manca il certificato: lancia prima 'fmg pin'"
+  local h; h=$(cn); [ -n "$h" ] || die "CN non leggibile da $PEM"
+  curl -sS -m 30 --cacert "$PEM" --resolve "$h:443:$FMG_IP" \
+    -H 'Content-Type: application/json' --data-binary @- "https://$h/jsonrpc"
+}
+
+code() { jq -r '.result[0].status.code // "?"'; }
+
+case ${1:-} in
+  pin)
+    echo | timeout 10 openssl s_client -connect "$FMG_IP:443" 2>/dev/null | openssl x509 > "$PEM.new" \
+      || die "certificato non scaricato"
+    openssl x509 -in "$PEM.new" -noout -subject -enddate -fingerprint -sha256
+    mv "$PEM.new" "$PEM"; chmod 600 "$PEM"
+    echo "salvato in $PEM: verifica che CN e impronta siano quelli attesi"
+    ;;
+  login)
+    [ -t 0 ] || die "login solo da terminale interattivo"
+    read -rp "utente FMG: " U
+    read -rsp "password: " P; echo
+    r=$(U=$U P=$P jq -nc '{id:1, method:"exec", params:[{url:"/sys/login/user", data:{user:env.U, passwd:env.P}}]}' | rpc)
+    unset P
+    c=$(code <<<"$r")
+    [ "$c" = 0 ] || { jq -c 'del(.session)' <<<"$r" >&2; die "login fallito (code $c)"; }
+    jq -r '.session' <<<"$r" > "$SES"; chmod 600 "$SES"
+    echo "login OK, sessione in $SES"
+    ;;
+  get)
+    url=${2:?uso: fmg get <url> [params-json]}; extra=${3:-'{}'}
+    [[ $url =~ ^/[A-Za-z0-9/_.:@-]*$ ]] || die "url non valida: $url"
+    jq -e 'type=="object" and (has("url")|not)' >/dev/null <<<"$extra" || die "params-json: oggetto JSON senza 'url'"
+    [ -s "$SES" ] || die "nessuna sessione: 'fmg login' (lo fa l'operatore)"
+    r=$(S=$(<"$SES") URL=$url X=$extra jq -nc '{id:1, method:"get", params:[(env.X|fromjson) + {url:env.URL}], session:env.S}' | rpc)
+    jq 'del(.session)' <<<"$r"
+    [ "$(code <<<"$r")" != -11 ] || echo "fmg: code -11: sessione scaduta o permessi mancanti ('fmg status')" >&2
+    ;;
+  status)
+    [ -s "$PEM" ] && echo "cert: $(cn) $(openssl x509 -in "$PEM" -noout -fingerprint -sha256 | cut -d= -f2)" || echo "cert: assente"
+    if [ ! -s "$SES" ]; then   # senza sessione: prova solo TLS e endpoint (atteso code -11)
+      c=$(jq -nc '{id:1, method:"get", params:[{url:"/sys/status"}]}' | rpc | code)
+      echo "tls/endpoint: $([ "$c" = -11 ] && echo OK || echo "inatteso (code $c)")"; echo "sessione: assente"; exit 0
+    fi
+    r=$(S=$(<"$SES") jq -nc '{id:1, method:"get", params:[{url:"/sys/status"}], session:env.S}' | rpc)
+    c=$(code <<<"$r"); [ "$c" = 0 ] && echo "sessione: valida ($(stat -c %y "$SES" | cut -c1-16))" || echo "sessione: non valida (code $c)"
+    ;;
+  logout)
+    [ -s "$SES" ] && S=$(<"$SES") jq -nc '{id:1, method:"exec", params:[{url:"/sys/logout"}], session:env.S}' | rpc \
+      | jq -c 'del(.session)' || true
+    rm -f "$SES"; echo "sessione rimossa"
+    ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac

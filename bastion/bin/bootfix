@@ -1,0 +1,52 @@
+#!/bin/bash
+# bootfix - porta installonly_limit=2 e rimuove i kernel vecchi (MODIFICA). Un host alla volta.
+#   bootfix [-f file | -H "h1 h2"] -y
+# Senza -y: non tocca nulla, mostra lo stato (bootcheck). Per host: backup /etc/dnf/dnf.conf.bak-<data>,
+# installonly_limit=2 (sostituito o aggiunto in [main]), `dnf -y remove --oldinstallonly` (dnf non
+# rimuove il kernel in uso). Si ferma al primo host in errore: i successivi non vengono toccati.
+set -u
+BIN=$(dirname "$(readlink -f "$0")")
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+hosts=(); yes=0
+while getopts ":f:H:yh" o; do
+  case $o in
+    f) read -ra hosts <<<"$(sed 's/#.*//; s/\r//' "$OPTARG" | tr '\n' ' ')" ;;
+    H) read -ra hosts <<<"$OPTARG" ;; y) yes=1 ;; *) usage ;;
+  esac
+done
+[ ${#hosts[@]} -gt 0 ] || usage
+if [ "$yes" -eq 0 ]; then
+  echo "SIMULAZIONE (nessuna modifica): stato attuale; rilancia con -y per applicare."
+  exec "$BIN/bootcheck" -H "${hosts[*]}"
+fi
+
+read -r -d '' remote <<'R'
+set -e
+conf=/etc/dnf/dnf.conf; command -v dnf >/dev/null || { echo "@@ERR niente dnf"; exit 1; }
+cp -p $conf $conf.bak-$(date +%Y%m%d%H%M)
+if grep -qE '^[[:space:]]*installonly_limit' $conf; then
+  sed -i -E 's/^[[:space:]]*installonly_limit[[:space:]]*=.*/installonly_limit=2/' $conf
+else
+  sed -i '/^\[main\]/a installonly_limit=2' $conf
+fi
+grep -q '^installonly_limit=2$' $conf || { echo "@@ERR limite non impostato"; exit 1; }
+before=$(df -Pm /boot | awk 'NR==2{print $4}')
+log=$(mktemp)
+if ! dnf -q -y remove --oldinstallonly >"$log" 2>&1; then
+  grep -q 'No old installonly packages' "$log" || { echo "@@ERR dnf: $(tail -1 "$log")"; rm -f "$log"; exit 1; }
+fi
+rm -f "$log"
+echo "@@OK|$(rpm -q kernel-core | grep -vc 'not installed')|$before|$(df -Pm /boot | awk 'NR==2{print $4}')|$(uname -r)"
+R
+fmt='%-4s %-38s %-4s %-20s %s\n'
+printf "$fmt" ESITO HOST KRN "BOOT lib prima>dopo" "KERNEL IN USO"
+for h in "${hosts[@]}"; do
+  out=$(printf '%s\n' "$remote" | timeout 300 "$BIN/hop" -s "$h" 2>&1); rc=$?
+  line=$(printf '%s\n' "$out" | grep '^@@' | tail -1); line=${line#@@}
+  if [ $rc -eq 0 ] && [ "${line%%|*}" = OK ]; then
+    IFS='|' read -r _ nk b a run <<<"$line"; printf "$fmt" OK "$h" "$nk" "${b}>${a}MB" "$run"
+  else
+    printf "$fmt" ERR "$h" "" "rc=$rc" "${line:-$(printf '%s\n' "$out" | tail -1)}"
+    echo "!! FERMATO: host successivi non toccati"; exit 1
+  fi
+done

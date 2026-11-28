@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# delega: avvia un sotto-agente in una copia isolata del repo (git worktree), senza conferme, e ne raccoglie
+# l'esito come diff. Chi delega (la regia) rivede il diff e decide se integrarlo. Procedura: skill `regia`.
+#
+#   delega avvia <backend> <modello> <brief.md> [--timeout 30m] [--id D-MMGG-NN]
+#   delega stato [<id>]          deleghe in corso e concluse (o una sola)
+#   delega esito <id>            esito.json, prima riga della risposta, file toccati
+#   delega applica <id>          git apply --3way del diff nel working tree della regia (dopo la revisione)
+#   delega pulisci <id>          rimuove il worktree (la cartella con brief, log e diff resta)
+#
+# Backend: claude, codex (scrittura nel worktree); gemini, opencode (consultazione: risposta, nessun file).
+# Il worktree parte dallo stato attuale della regia: HEAD + modifiche ai file tracciati (git stash create, che non
+# tocca né working tree né stash). I file non tracciati non ci sono: vanno committati o citati nel brief.
+# Il sotto-agente non ha rx, rapi, ssh, ~/.rx né rete per il codex (sandbox workspace-write).
+# Exit: 0 ok, 2 uso, 3 delega inesistente, 4 backend non disponibile, 5 diff non applicabile.
+set -euo pipefail
+
+ROOT="${DELEGA_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null)}"
+[[ -n "$ROOT" ]] || { echo "delega: lanciare dentro il repo" >&2; exit 2; }
+BASE_DIR="$ROOT/tmp/deleghe"
+SESSION="${DELEGA_TMUX:-agents}"
+die() { echo "delega: $1" >&2; exit "${2:-2}"; }
+
+preambolo() { cat <<'EOF'
+# Regole del sotto-agente (le fissa la regia, valgono sopra il brief)
+- Lavori in una copia isolata del repo: la cartella corrente. Modifica liberamente i file necessari al compito:
+  il risultato è il diff di questa copia, che la regia rivede. Non chiedere conferme: nessuno ti risponde.
+- Vietati: rx, rapi, ssh, scp, accessi a ~/.rx, ~/.ssh, vault o credenziali, git commit/push/checkout, rete
+  (salvo che il brief la preveda). Resta nel perimetro del brief.
+- Il risultato è il diff dei file del repo: non scrivere risultati in cartelle ignorate da git (es. tmp/), che
+  non arrivano alla regia. Un rapporto va in un file nuovo fuori da quelle cartelle, se il brief non dice dove.
+- Preferisci soluzioni deterministiche: se il compito è ricorrente, scrivi o migliora uno script con un test.
+- Se serve una decisione che il brief non risolve, fermati senza indovinare.
+- Ultimo messaggio, prima riga obbligatoria, una tra:
+    ESITO: completato
+    ESITO: domanda      (poi la domanda, le opzioni e cosa cambia con ciascuna)
+    ESITO: bloccato     (poi la causa e cosa servirebbe)
+  Poi al massimo 15 righe: cosa hai fatto, come l'hai verificato, cosa resta aperto.
+
+# Brief
+EOF
+}
+
+# ambiente ripulito: niente chiavi API (claude e codex restano sull'abbonamento)
+pulisci_env() {
+  local v
+  for v in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+    case "$v" in *_API_KEY|*_AUTH_TOKEN|*_ACCESS_TOKEN|*_SECRET|*_PASSWORD|CLAUDE_CODE_USE_*|SSH_AUTH_SOCK) unset "$v" ;; esac
+  done
+}
+
+nuovo_id() {
+  local p n=1; p="D-$(date +%m%d)"
+  while [[ -e "$BASE_DIR/$p-$(printf %02d $n)" ]]; do n=$((n+1)); done
+  printf '%s-%02d' "$p" "$n"
+}
+
+avvia() {
+  local backend="${1:-}" modello="${2:-}" brief="${3:-}" to=30m id=""
+  shift 3 || die "uso: delega avvia <backend> <modello> <brief.md> [--timeout 30m] [--id D-MMGG-NN]"
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --timeout) to="$2"; shift 2 ;; --id) id="$2"; shift 2 ;; *) die "opzione sconosciuta: $1" ;; esac; done
+  [[ -r "$brief" ]] || die "brief non leggibile: $brief"
+  [[ "$to" =~ ^[0-9]+[smh]?$ ]] || die "timeout non valido: $to"
+  case "$backend" in claude|codex|gemini|opencode) ;; *) die "backend non gestito: $backend" ;; esac
+  command -v "$backend" >/dev/null || die "$backend non installato" 4
+  [[ "$modello" =~ ^[A-Za-z0-9._:/-]+$ ]] || die "modello non valido: $modello"
+  command -v tmux >/dev/null || die "manca tmux" 4
+  id="${id:-$(nuovo_id)}"; [[ "$id" =~ ^D-[0-9]{4}-[0-9]{2}$ ]] || die "id non valido: $id"
+  local d="$BASE_DIR/$id"; [[ ! -e "$d" ]] || die "$id esiste già"
+  mkdir -p "$d"
+  local base; base=$(git -C "$ROOT" stash create 2>/dev/null || true); base="${base:-$(git -C "$ROOT" rev-parse HEAD)}"
+  case "$backend" in
+    claude|codex) git -C "$ROOT" worktree add -q --detach "$d/wt" "$base" ;;
+    *) mkdir -p "$d/wt" ;;   # consultazione: cartella vuota, nessun accesso al repo
+  esac
+  { preambolo; cat "$brief"; } > "$d/prompt.md"
+  cp "$brief" "$d/brief.md"
+  printf '{"id":"%s","backend":"%s","modello":"%s","base":"%s","timeout":"%s","avvio":"%s","stato":"in corso"}\n' \
+    "$id" "$backend" "$modello" "$base" "$to" "$(date -Is)" > "$d/esito.json"
+  tmux has-session -t "=$SESSION" 2>/dev/null || tmux new-session -d -s "$SESSION" -c "$ROOT"
+  tmux new-window -d -t "=$SESSION:" -n "$id" -c "$d/wt" "DELEGA_ROOT=$(printf %q "$ROOT") $(printf %q "$(readlink -f "$0")") _esegui $id; read -r -t 600 _"
+  echo "$id avviato: $backend/$modello, timeout $to, tmux $SESSION:$id, cartella tmp/deleghe/$id"
+}
+
+esegui() {   # gira nella finestra tmux
+  local id="$1" d="$BASE_DIR/$1" backend modello to rc=0 t0
+  backend=$(sed -n 's/.*"backend":"\([^"]*\)".*/\1/p' "$d/esito.json")
+  modello=$(sed -n 's/.*"modello":"\([^"]*\)".*/\1/p' "$d/esito.json")
+  to=$(sed -n 's/.*"timeout":"\([^"]*\)".*/\1/p' "$d/esito.json")
+  cd "$d/wt"; pulisci_env; t0=$(date +%s)
+  case "$backend" in
+    claude) timeout "$to" claude -p --model "$modello" --permission-mode dontAsk --no-session-persistence \
+              --allowedTools Read Edit Write Glob Grep 'Bash(git diff:*)' 'Bash(git status:*)' 'Bash(ls:*)' \
+                'Bash(bash -n:*)' 'Bash(shellcheck:*)' 'Bash(python3 -m unittest:*)' 'Bash(python3 -m py_compile:*)' \
+                "Bash(bash tools/*/tests/*)" "Bash(bash */tests/*)" \
+              --disallowedTools 'mcp__*' 'Bash(rx:*)' 'Bash(rapi:*)' 'Bash(rxm:*)' 'Bash(ssh:*)' 'Bash(scp:*)' \
+                'Read(~/.rx/**)' 'Read(~/.ssh/**)' \
+              < "$d/prompt.md" > "$d/risposta.md" 2> "$d/stderr.log" || rc=$? ;;
+    codex)  timeout "$to" codex --ask-for-approval never exec --sandbox workspace-write -C "$d/wt" \
+              --skip-git-repo-check --ephemeral -m "$modello" -o "$d/risposta.md" - \
+              < "$d/prompt.md" > "$d/out.log" 2> "$d/stderr.log" || rc=$? ;;
+    gemini) timeout "$to" gemini --approval-mode plan -m "$modello" -p "Rispondi al mandato ricevuto sopra." \
+              < "$d/prompt.md" > "$d/risposta.md" 2> "$d/stderr.log" || rc=$? ;;
+    opencode) timeout "$to" opencode run --pure --agent plan --dir "$d/wt" -f "$d/prompt.md" -m "$modello" \
+              "Segui il mandato nel file allegato e rispondi in testo." > "$d/risposta.md" 2> "$d/stderr.log" || rc=$? ;;
+  esac
+  local dur=$(( $(date +%s) - t0 )) esito file=0
+  if [[ -d "$d/wt/.git" || -f "$d/wt/.git" ]]; then
+    git -C "$d/wt" add -A -N . 2>/dev/null || true
+    git -C "$d/wt" diff --binary HEAD > "$d/diff.patch" || true
+    file=$(git -C "$d/wt" diff --name-only HEAD | grep -c . || true)
+    git -C "$d/wt" ls-files -o -i --exclude-standard | grep -v -e __pycache__ -e '\.pyc$' > "$d/ignorati.txt" || true
+  fi
+  local ign; ign=$(grep -c . "$d/ignorati.txt" 2>/dev/null || true)
+  esito=$(grep -m1 -oE '^ESITO: (completato|domanda|bloccato)' "$d/risposta.md" 2>/dev/null | cut -d' ' -f2 || true)
+  [[ $rc -eq 124 ]] && esito="timeout"
+  printf '{"id":"%s","backend":"%s","modello":"%s","rc":%d,"durata_s":%d,"esito":"%s","file_cambiati":%s,"file_ignorati":%s,"fine":"%s","stato":"concluso"}\n' \
+    "$id" "$backend" "$modello" "$rc" "$dur" "${esito:-senza ESITO}" "${file:-0}" "${ign:-0}" "$(date -Is)" > "$d/esito.json"
+  echo "== $id concluso: rc=$rc esito=${esito:-senza ESITO} file=${file:-0} ($dur s)"
+}
+
+stato() {
+  [[ -d "$BASE_DIR" ]] || { echo "nessuna delega"; return 0; }
+  local f; for f in "$BASE_DIR"/${1:-D-*}/esito.json; do [[ -r "$f" ]] && cat "$f"; done
+}
+
+esito() {
+  local d="$BASE_DIR/${1:?id}"; [[ -d "$d" ]] || die "delega $1 inesistente" 3
+  cat "$d/esito.json"; echo "--- risposta"; head -20 "$d/risposta.md" 2>/dev/null || echo "(nessuna)"
+  if [[ -s "$d/diff.patch" ]]; then echo "--- diff"; git apply --stat "$d/diff.patch"; fi
+  if [[ -s "$d/ignorati.txt" ]]; then echo "--- file nuovi in percorsi ignorati (fuori dal diff)"; cat "$d/ignorati.txt"; fi
+}
+
+applica() {
+  local d="$BASE_DIR/${1:?id}"; [[ -s "$d/diff.patch" ]] || die "nessun diff per $1" 3
+  git -C "$ROOT" apply --3way --check "$d/diff.patch" 2>/dev/null || git -C "$ROOT" apply --check "$d/diff.patch" ||
+    die "diff di $1 non applicabile sul working tree attuale" 5
+  git -C "$ROOT" apply --3way "$d/diff.patch" 2>/dev/null || git -C "$ROOT" apply "$d/diff.patch"
+  echo "$1 applicato (non committato)"
+}
+
+pulisci() {
+  local d="$BASE_DIR/${1:?id}"; [[ -d "$d" ]] || die "delega $1 inesistente" 3
+  if [[ -e "$d/wt/.git" ]]; then git -C "$ROOT" worktree remove --force "$d/wt"; else rm -rf -- "$d/wt"; fi
+  echo "$1: worktree rimosso, restano brief, risposta, diff ed esito in tmp/deleghe/$1"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  avvia) avvia "$@" ;; _esegui) esegui "$@" ;; stato) stato "$@" ;; esito) esito "$@" ;;
+  applica) applica "$@" ;; pulisci) pulisci "$@" ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,39 @@
+#!/bin/bash
+# cvcheck - il kernel atteso è raggiungibile dalla content view? (sola lettura).
+#   cvcheck [-f file | -H "h1 h2"] -k 7=<kernel> -k 8=<kernel> -k 9=<kernel> [-P N]
+#   kernel in formato uname -r (accettati anche "kernel-..." e ".rpm"); major e yum/dnf rilevati sull'host.
+# Esiti: INSTALLATO | DISPONIBILE (in repo, non ancora installato) | MANCANTE (né installato né in repo:
+#   CV/entitlement da verificare) | NO_ATTESO (manca -k per quel major) | DOWN
+set -u
+BIN=$(dirname "$(readlink -f "$0")")
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+src=(); par=8; ks=()
+while getopts ":f:H:k:P:h" o; do
+  case $o in
+    f) src=(-f "$OPTARG") ;; H) src=(-H "$OPTARG") ;; P) par=$OPTARG ;;
+    k) v=${OPTARG#*=}; v=${v#kernel-}; v=${v%.rpm}; ks+=("${OPTARG%%=*}=$v") ;;
+    *) usage ;;
+  esac
+done
+[ ${#src[@]} -gt 0 ] && [ ${#ks[@]} -gt 0 ] || usage
+
+read -r -d '' remote <<'R'
+maj=$(grep -oE "[0-9]+" /etc/redhat-release | head -1); k=""
+for a in "$@"; do [ "${a%%=*}" = "$maj" ] && k=${a#*=}; done
+[ -n "$k" ] || { echo "@@$maj|-|NO_ATTESO"; exit 0; }
+mgr=dnf; command -v dnf >/dev/null || mgr=yum
+if rpm -q "kernel-$k" >/dev/null 2>&1; then e=INSTALLATO
+elif $mgr -q list available "kernel-$k" 2>/dev/null | grep -q "^kernel"; then e=DISPONIBILE
+else e=MANCANTE; fi
+echo "@@$maj|$k|$e"
+R
+fmt='%-12s %-38s %-4s %s\n'
+printf "$fmt" ESITO HOST MAJ "KERNEL ATTESO"
+printf '%s\n' "$remote" | "$BIN/hopm" "${src[@]}" -P "$par" -T 180 -s "${ks[@]}" | while IFS= read -r line; do
+  case $line in
+    *" | @@"*) h=${line%% | *}; IFS='|' read -r maj k e <<<"${line#* | @@}"; printf "$fmt" "$e" "$h" "$maj" "$k" ;;
+    "== "*" OK") ;;
+    "== "*) h=${line#== }; h=${h%% *}; printf "$fmt" DOWN "$h" "" "${line#== $h }" ;;
+    "!!"*|"## "*) echo "$line" ;;
+  esac
+done

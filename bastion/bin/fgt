@@ -1,0 +1,214 @@
+#!/usr/bin/python3 -I
+"""fgt: client REST API FortiOS in SOLA LETTURA, da usare su un bastion (col proprio utente) quando il FortiGate è
+raggiungibile solo da lì. Dalla WSL, se il FortiGate è raggiungibile, usa invece rapi (docs/04-fortigate-rest.md).
+Indirizzo: variabile FGT_IP oppure file ~/.fgt/host (una riga, IP o nome).
+
+  fgt pin                         legge il certificato del FortiGate, ne stampa soggetto, scadenza e impronta SHA-256
+                                  e salva l'impronta in ~/.fgt/pin
+  fgt login                       admin con password: chiede utente e password SUL TERMINALE, fa il login come la GUI
+                                  (/logincheck) e salva i cookie di sessione in ~/.fgt/session (0600)
+  fgt token                       utente REST API: chiede il token SUL TERMINALE e lo salva in ~/.fgt/token (0600)
+  fgt get <path> [chiave=valore ...]
+                                  es.: fgt get /api/v2/monitor/system/status
+                                       fgt get /api/v2/cmdb/firewall/policy format=policyid|name|srcaddr|dstaddr
+  fgt status                      pin, credenziale in uso e prova su /api/v2/monitor/system/status (senza stamparle)
+  fgt logout                      chiude la sessione sul FortiGate e cancella ~/.fgt/session
+  fgt forget                      cancella ~/.fgt/token (il token va revocato sul FortiGate da chi lo gestisce)
+
+Regole:
+- Solo metodo GET, solo path /api/v2/monitor/... e /api/v2/cmdb/... (più /logincheck e /logout per la sessione).
+- Password, token e cookie non passano mai dalla riga di comando: li legge o scrive questo processo.
+- Certificato del FortiGate spesso autofirmato o scaduto: niente verifica della catena, ma la connessione si interrompe prima
+  di inviare password, token o cookie se l'impronta SHA-256 non è quella salvata con "pin".
+- Se ci sono sia token sia sessione, si usa il token.
+"""
+import getpass, hashlib, http.client, json, os, re, ssl, subprocess, sys
+from urllib.parse import urlencode, quote
+
+D = os.path.expanduser("~/.fgt")
+HOST = os.environ.get("FGT_IP") or (open(os.path.join(D, "host")).read().strip() if os.path.isfile(os.path.join(D, "host")) else "")
+if not HOST:
+    sys.stderr.write("fgt: manca l'indirizzo: FGT_IP=<ip> oppure echo <ip> > ~/.fgt/host\n")
+    sys.exit(2)
+PIN, TOK, SES = (os.path.join(D, n) for n in ("pin", "token", "session"))
+PATH_RE = re.compile(r"^/api/v2/(monitor|cmdb)(/[A-Za-z0-9_.-]+)+/?$")
+
+
+def die(msg, code=1):
+    sys.stderr.buffer.write(("fgt: " + msg + "\n").encode("utf-8"))
+    sys.exit(code)
+
+
+def fp(der):
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def connect():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if hasattr(ssl, "PROTOCOL_TLS_CLIENT") else ssl.SSLContext(ssl.PROTOCOL_SSLv23)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE          # catena scaduta: l'autenticità la garantisce il confronto dell'impronta
+    c = http.client.HTTPSConnection(HOST, 443, context=ctx, timeout=30)
+    c.connect()
+    return c, c.sock.getpeercert(binary_form=True)
+
+
+def pinned():
+    """Connessione solo se l'impronta coincide con quella salvata."""
+    if not os.path.isfile(PIN):
+        die("manca l'impronta: lancia prima 'fgt pin'")
+    pin = open(PIN).read().strip()
+    c, der = connect()
+    if fp(der) != pin:
+        c.close()
+        die("impronta del certificato DIVERSA da quella salvata: connessione interrotta, niente credenziali inviate", 5)
+    return c
+
+
+def write600(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text + "\n")
+    os.chmod(path, 0o600)
+
+
+def cookies_from(resp):
+    out = {}
+    for h in resp.msg.get_all("Set-Cookie") or []:
+        name, _, val = h.split(";", 1)[0].partition("=")
+        name, val = name.strip(), val.strip().strip('"')
+        if name and val and val.lower() not in ("deleted", "0"):
+            out[name] = val
+    return out
+
+
+def auth_headers():
+    if os.path.isfile(TOK):
+        return {"Authorization": "Bearer " + open(TOK).read().strip()}, "token"
+    if os.path.isfile(SES):
+        ck = json.load(open(SES))
+        return {"Cookie": "; ".join("%s=%s" % kv for kv in ck.items())}, "sessione"
+    die("nessuna credenziale: 'fgt login' (admin con password) o 'fgt token' (utente REST API), li lancia l'operatore")
+
+
+def get(path, params=None):
+    if not PATH_RE.match(path) or ".." in path:
+        die("path non ammesso (solo /api/v2/monitor/... e /api/v2/cmdb/...): " + path)
+    hdr, kind = auth_headers()
+    c = pinned()
+    url = quote(path) + ("?" + urlencode(params) if params else "")
+    hdr["Accept"] = "application/json"
+    c.request("GET", url, headers=hdr)
+    del hdr
+    r = c.getresponse()
+    body = r.read().decode("utf-8", "replace")
+    c.close()
+    return r.status, body, kind
+
+
+def login():
+    if not sys.stdin.isatty():
+        die("login solo da terminale interattivo")
+    if not os.path.isfile(PIN):
+        die("manca l'impronta: lancia prima 'fgt pin'")
+    user = input("utente FortiGate: ").strip()
+    pwd = getpass.getpass("password: ")
+    form = urlencode({"username": user, "secretkey": pwd, "ajax": "1"})
+    del pwd
+    c = pinned()
+    c.request("POST", "/logincheck", body=form,
+              headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "*/*"})
+    del form
+    r = c.getresponse()
+    body = r.read().decode("utf-8", "replace")
+    ck = cookies_from(r)
+    c.close()
+    # ajax=1: il body inizia con "1" se il login è riuscito; "0" credenziali errate, "2" utenza bloccata,
+    # "3" serve il secondo fattore; altri casi (cambio password obbligatorio, banner) vanno letti nel body.
+    if r.status == 200 and body[:1] == "1" and any(k.upper().startswith("APSCOOKIE") for k in ck):
+        write600(SES, json.dumps(ck))
+        print("login OK, sessione in " + SES)
+        return
+    esito = {"0": "credenziali errate o IP non tra i trusthost", "2": "utenza bloccata (troppi tentativi)",
+             "3": "richiesto il secondo fattore (non gestito)"}.get(body[:1], "esito non riconosciuto")
+    die("login fallito: HTTP %d, %s. Inizio della risposta: %r" % (r.status, esito, body[:160]))
+
+
+def logout():
+    if os.path.isfile(SES):
+        ck = json.load(open(SES))
+        try:
+            c = pinned()
+            c.request("GET", "/logout", headers={"Cookie": "; ".join("%s=%s" % kv for kv in ck.items())})
+            print("logout: HTTP %d" % c.getresponse().status)
+            c.close()
+        finally:
+            os.remove(SES)
+    print("sessione rimossa")
+
+
+def main(a):
+    os.umask(0o077)
+    os.makedirs(D, mode=0o700, exist_ok=True)
+    os.chmod(D, 0o700)
+    cmd = a[0] if a else ""
+    if cmd == "pin":
+        c, der = connect()
+        c.close()
+        pem = ssl.DER_cert_to_PEM_cert(der)
+        info = subprocess.run(["openssl", "x509", "-noout", "-subject", "-enddate"], input=pem.encode(),
+                              stdout=subprocess.PIPE).stdout.decode()
+        print(info.strip())
+        print("SHA256 " + fp(der))
+        write600(PIN, fp(der))
+        print("impronta salvata in " + PIN + ": verifica che sia quella attesa")
+    elif cmd == "login":
+        login()
+    elif cmd == "token":
+        if not sys.stdin.isatty():
+            die("token solo da terminale interattivo")
+        t = getpass.getpass("token REST API FortiGate: ").strip()
+        if not re.match(r"^[A-Za-z0-9]{20,64}$", t):
+            die("formato inatteso (atteso alfanumerico): non salvato")
+        write600(TOK, t)
+        print("token salvato in " + TOK)
+    elif cmd == "get":
+        if len(a) < 2:
+            die("uso: fgt get <path> [chiave=valore ...]", 2)
+        params = []
+        for kv in a[2:]:
+            if "=" not in kv:
+                die("parametro non nella forma chiave=valore: " + kv, 2)
+            params.append(tuple(kv.split("=", 1)))
+        st, body, kind = get(a[1], params)
+        sys.stdout.buffer.write(body.encode("utf-8") + b"\n")   # UTF-8 anche senza tty (rx: locale ASCII)
+        sys.stdout.flush()
+        if st != 200:
+            die("HTTP %d con %s%s" % (st, kind, " (scaduta/errata o IP non tra i trusthost)" if st == 401 else
+                                      " (profilo senza permesso di lettura su questa risorsa)" if st == 403 else ""))
+    elif cmd == "status":
+        print("pin: " + (open(PIN).read().strip() if os.path.isfile(PIN) else "assente"))
+        print("token: " + ("presente" if os.path.isfile(TOK) else "assente"))
+        print("sessione: " + ("presente" if os.path.isfile(SES) else "assente"))
+        if os.path.isfile(PIN) and (os.path.isfile(TOK) or os.path.isfile(SES)):
+            st, body, kind = get("/api/v2/monitor/system/status")
+            try:
+                j = json.loads(body)
+                print("api (%s): HTTP %d, %s %s build %s, vdom %s" % (kind, st,
+                      j.get("results", {}).get("model_name", "?"), j.get("version", "?"), j.get("build", "?"),
+                      j.get("vdom", "?")))
+            except ValueError:
+                print("api (%s): HTTP %d (risposta non JSON: sessione scaduta?)" % (kind, st))
+    elif cmd == "logout":
+        logout()
+    elif cmd == "forget":
+        if os.path.isfile(TOK):
+            os.remove(TOK)
+        print("token rimosso (revoca sul FortiGate a carico di chi lo gestisce)")
+    else:
+        print(__doc__.strip().split("\n\nRegole:")[0])
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

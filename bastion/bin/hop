@@ -1,0 +1,72 @@
+#!/bin/bash
+# hop - dal bastion al target: ssh con l'utente e la chiave configurati, traccia in syslog. Installato nella home
+# di ognuno sul bastion (bastion/deploy.sh -> ~/scripts/bin/hop). Generalizza un wrapper "da bastion a root sul
+# target" (tipico: chiave sysadmin con passphrase tenuta da keychain); se il cliente ha già un suo wrapper, usa
+# quello e adatta RX_HOP (vedi tools/README.md).
+#
+# Uso:
+#   hop <host>                       shell interattiva
+#   hop <host> '<comando>'           esegue il comando (anche multiriga, con apici)
+#   hop <host> cmd arg1 arg2         gli argomenti arrivano tutti al target
+# Opzioni (prima dell'host):
+#   -n        stdin da /dev/null (cicli "while read")
+#   -s        esegue lo script letto da stdin (bash -s); gli argomenti dopo l'host vanno allo script
+#   -t SEC    ConnectTimeout (default 5)
+#   -v        diagnostica ssh (toglie -q, aggiunge -v)
+# Exit: quello del comando remoto; 255 = errore ssh (host giù, chiave rifiutata, host key sconosciuta);
+#       254 = chiave non sbloccata e nessun terminale per chiedere la passphrase.
+#
+# Configurazione: ~/scripts/hop.conf (facoltativo, sintassi bash), valori di default:
+#   HOP_USER=root            utente sul target
+#   HOP_KEY=                 chiave privata (vuoto: quella di default di ssh o l'agent già presente)
+#   HOP_KEYCHAIN=auto        auto: usa keychain se installato e HOP_KEY è impostata | no
+#   HOP_KEYCHAIN_TTL=540     minuti di vita della passphrase in keychain
+#   HOP_HOSTKEY=yes          StrictHostKeyChecking: yes (consigliato) | accept-new. "no" solo per scelta esplicita
+#                            e documentata del cliente (es. IP riciclati), mai come scorciatoia.
+set -u
+HOP_USER=root HOP_KEY= HOP_KEYCHAIN=auto HOP_KEYCHAIN_TTL=540 HOP_HOSTKEY=yes
+CONF=${HOP_CONF:-$HOME/scripts/hop.conf}
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+ME=$(whoami)
+usage() { sed -n '7,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+nflag=0; script=0; cto=5; verb=-q
+while getopts ":nst:vh" o; do
+  case $o in
+    n) nflag=1 ;;
+    s) script=1 ;;
+    t) cto=$OPTARG ;;
+    v) verb=-v ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND-1))
+[ $# -ge 1 ] || usage
+HOST=$1; shift
+
+# Chiave: passphrase chiesta solo se c'è un terminale; da script/rx esce pulito (254) invece di tentare.
+if [ -n "$HOP_KEY" ] && [ "$HOP_KEYCHAIN" = auto ] && command -v keychain >/dev/null; then
+  if [ -t 0 ] && [ "$script" -eq 0 ]; then
+    eval "$(keychain --eval --agents ssh "$HOP_KEY" --timeout "$HOP_KEYCHAIN_TTL" -q)"
+  else
+    eval "$(keychain --eval --agents ssh --noask "$HOP_KEY" --timeout "$HOP_KEYCHAIN_TTL" -q)"
+    ssh-add -l >/dev/null 2>&1 || {
+      echo "hop: chiave non sbloccata: esegui una volta 'hop <host>' da terminale sul bastion" >&2; exit 254; }
+  fi
+fi
+
+logger -t hop "$ME used $HOP_USER account on $HOST"
+cmd="$*"; [ "$script" -eq 1 ] && cmd="[script stdin] $cmd"
+[ -n "$cmd" ] && logger -t hop-cmd "$ME@$HOST: ${cmd:0:300}"
+
+opts=(-o StrictHostKeyChecking="$HOP_HOSTKEY" -o BatchMode=yes -o ConnectTimeout="$cto"
+      -o ServerAliveInterval=10 -o ServerAliveCountMax=2 "$verb")
+[ -n "$HOP_KEY" ] && opts+=(-i "$HOP_KEY")
+[ "$nflag" -eq 1 ] && opts+=(-n)          # niente array vuoti: bash 4.2 + set -u li dà "unbound"
+if [ "$script" -eq 1 ]; then
+  # argomenti dello script quotati: ssh li riunisce con spazi e la shell remota li ri-spezzerebbe
+  qargs=""; [ $# -gt 0 ] && qargs=$(printf '%q ' "$@")
+  exec ssh "${opts[@]}" "$HOP_USER@$HOST" "bash -s -- $qargs"
+fi
+exec ssh "${opts[@]}" "$HOP_USER@$HOST" "$@"

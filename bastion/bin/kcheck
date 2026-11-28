@@ -1,0 +1,42 @@
+#!/bin/bash
+# kcheck - kernel e boot dopo il patching (sola lettura).
+#   kcheck [-f file | -H "h1 h2"] [-S "AAAA-MM-GG hh:mm"] [-k 8=<kernel>] [-k 9=<kernel>] [-P N]
+#   -S   inizio operazioni: un boot precedente = host NON riavviato
+#   -k   kernel atteso per major RHEL (formato uname -r; accettati anche "kernel-..." e ".rpm")
+#   -P   host in parallelo (default 8)
+# Verdetti: OK | PENDING (installato un kernel più nuovo di quello in uso: serve reboot)
+#   | NON_RIAVVIATO | KERNEL_ERRATO (in uso != atteso) | NO_ATTESO (manca -k per quel major) | DOWN
+set -u
+BIN=$(dirname "$(readlink -f "$0")")
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+src=(); since=""; par=8; declare -A K
+while getopts ":f:H:S:k:P:h" o; do
+  case $o in
+    f) src=(-f "$OPTARG") ;; H) src=(-H "$OPTARG") ;; S) since=$OPTARG ;; P) par=$OPTARG ;;
+    k) v=${OPTARG#*=}; v=${v#kernel-}; v=${v#core-}; v=${v%.rpm}; K[${OPTARG%%=*}]=$v ;;
+    *) usage ;;
+  esac
+done
+[ ${#src[@]} -gt 0 ] || usage
+since_s=0; if [ -n "$since" ]; then since_s=$(date -d "$since" +%s) || exit 2; fi
+
+remote='echo "@@$(uname -r)|$(uptime -s)|$(rpm -q --last kernel 2>/dev/null | head -1 | cut -d" " -f1)|$(grep -oE "[0-9]+\.[0-9]+" /etc/redhat-release | head -1)"'
+fmt='%-14s %-38s %-32s %-32s %-19s %s\n'
+printf "$fmt" VERDETTO HOST IN_USO ULTIMO_INSTALLATO BOOT RHEL
+printf '%s\n' "$remote" | "$BIN/hopm" "${src[@]}" -P "$par" -T 60 -s | while IFS= read -r line; do
+  case $line in
+    *" | @@"*)
+      h=${line%% | *}; IFS='|' read -r run boot last rel <<<"${line#* | @@}"; last=${last#kernel-}
+      exp=${K[${rel%%.*}]:-}
+      if [ "$since_s" -gt 0 ] && [ "$(date -d "$boot" +%s)" -lt "$since_s" ]; then v=NON_RIAVVIATO
+      elif [ -n "$exp" ] && [ "$run" != "$exp" ]; then v=KERNEL_ERRATO
+      elif [ "$run" != "$last" ]; then v=PENDING
+      elif [ ${#K[@]} -gt 0 ] && [ -z "$exp" ]; then v=NO_ATTESO
+      else v=OK; fi
+      printf "$fmt" "$v" "$h" "$run" "$last" "$boot" "$rel" ;;
+    "== "*" OK") ;;
+    "== "*) h=${line#== }; h=${h%% *}; printf "$fmt" DOWN "$h" "${line#== $h }" "" "" "" ;;
+    "!!"*|"## "*) echo "$line" ;;
+  esac
+done

@@ -1,0 +1,20 @@
+# Livello personale: mai nel repo condiviso
+.claude/settings.local.json
+CLAUDE.local.md
+*.local.md
+# Dati locali e segreti (vivono in ~/.rx, qui solo per sicurezza)
+*.gpg
+vault*
+masters.tsv
+inventory.tsv
+apis.tsv
+keys.tsv
+rx.log
+api.log
+# Scarti
+*.swp
+*~
+.DS_Store
+__pycache__/
+# Body preparati per rapi read/send (vedi CLAUDE.md)
+tmp/

@@ -1,0 +1,42 @@
+#!/bin/bash
+# bootcheck - stato di /boot prima dell'install (sola lettura).
+#   bootcheck [-f file | -H "h1 h2"] [-P N]
+# Colonne: installonly_limit, n. kernel, /boot libero/totale, MB di un kernel (vmlinuz+initramfs in uso),
+# kernel che `dnf remove --oldinstallonly` toglierebbe con limite 2.
+# Verdetti: OK | FIX (limit != 2 o > 2 kernel: usare bootfix) | SPAZIO (anche dopo il fix /boot libero
+#   < 1.5 x un kernel) | YUM (RHEL7, niente dnf: a parte) | DOWN
+set -u
+BIN=$(dirname "$(readlink -f "$0")")
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+src=(); par=8
+while getopts ":f:H:P:h" o; do
+  case $o in f) src=(-f "$OPTARG") ;; H) src=(-H "$OPTARG") ;; P) par=$OPTARG ;; *) usage ;; esac
+done
+[ ${#src[@]} -gt 0 ] || usage
+
+read -r -d '' remote <<'R'
+command -v dnf >/dev/null || { echo "@@YUM"; exit 0; }
+lim=$(awk -F= '/^[[:space:]]*installonly_limit/{gsub(/[[:space:]]/,"",$2); print $2}' /etc/dnf/dnf.conf)
+run=$(uname -r)
+nk=$(rpm -q kernel-core 2>/dev/null | grep -vc 'not installed')
+read -r size free < <(df -Pm /boot | awk 'NR==2{print $2, $4}')
+need=$(du -cm /boot/vmlinuz-$run /boot/initramfs-$run.img 2>/dev/null | awk 'END{print $1}')
+rml=$(dnf -q remove --oldinstallonly --setopt=installonly_limit=2 --assumeno 2>/dev/null | awk '/^ kernel/{print $1"-"$3}' | sort -u | tr '\n' ' ')
+echo "@@${lim:-3(def)}|$nk|$free|$size|${need:-100}|$rml"
+R
+fmt='%-8s %-38s %-7s %-3s %-12s %-6s %s\n'
+printf "$fmt" VERDETTO HOST LIMITE KRN "BOOT lib/tot" "1KRN" "DA RIMUOVERE (limite 2)"
+printf '%s\n' "$remote" | "$BIN/hopm" "${src[@]}" -P "$par" -T 120 -s | while IFS= read -r line; do
+  case $line in
+    *" | @@YUM") printf "$fmt" YUM "${line%% | *}" - - - - "niente dnf (RHEL7?)" ;;
+    *" | @@"*)
+      h=${line%% | *}; IFS='|' read -r lim nk free size need rml <<<"${line#* | @@}"
+      nrm=$(echo $rml | wc -w); v=OK
+      { [ "$lim" != 2 ] || [ "$nk" -gt 2 ]; } && v=FIX
+      [ $(( free + nrm * need )) -lt $(( need * 3 / 2 )) ] && v=SPAZIO
+      printf "$fmt" "$v" "$h" "$lim" "$nk" "$free/${size}MB" "$need" "${rml:--}" ;;
+    "== "*" OK") ;;
+    "== "*) h=${line#== }; h=${h%% *}; printf "$fmt" DOWN "$h" "${line#== $h }" "" "" "" "" ;;
+    "!!"*|"## "*) echo "$line" ;;
+  esac
+done

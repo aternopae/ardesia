@@ -1,0 +1,27 @@
+#!/bin/bash
+# pkghist - pacchetti installati/aggiornati da una certa data (sola lettura).
+#   pkghist [-f file | -H "h1 h2"] -S "AAAA-MM-GG [hh:mm]" [-l] [-P N]
+#   Default: una riga per host con il conteggio e i pacchetti chiave (kernel, glibc, openssl, systemd).
+#   -l: elenco completo "host | data pacchetto".
+set -u
+BIN=$(dirname "$(readlink -f "$0")")
+usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+src=(); since=""; full=0; par=8
+while getopts ":f:H:S:lP:h" o; do
+  case $o in f) src=(-f "$OPTARG") ;; H) src=(-H "$OPTARG") ;; S) since=$OPTARG ;; l) full=1 ;; P) par=$OPTARG ;; *) usage ;; esac
+done
+[ ${#src[@]} -gt 0 ] && [ -n "$since" ] || usage
+since_s=$(date -d "$since" +%s) || exit 2
+
+remote="rpm -qa --queryformat '%{INSTALLTIME} %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' | awk -v s=$since_s '\$1>=s' | sort -n | while read t p; do echo \"@@\$(date -d @\$t '+%F %T') \$p\"; done"
+if [ "$full" -eq 1 ]; then
+  printf '%s\n' "$remote" | "$BIN/hopm" "${src[@]}" -P "$par" -T 120 -s | sed 's/ | @@/ | /'
+  exit
+fi
+fmt='%-38s %-6s %s\n'
+printf "$fmt" HOST N_PKG "PACCHETTI CHIAVE (kernel/glibc/openssl/systemd)"
+printf '%s\n' "$remote" | "$BIN/hopm" "${src[@]}" -P "$par" -T 120 -s | awk -v fmt="$fmt" '
+  / \| @@/ { h=$1; n[h]++; p=$NF; if (p ~ /^(kernel|kernel-core|glibc|openssl|openssl-libs|systemd)-[0-9]/) k[h]=k[h] " " p; next }
+  /^== / && !/ OK$/ { h=$2; sub(/^== [^ ]+ /,""); printf fmt, h, "-", $0; next }
+  /^== / { h=$2; printf fmt, h, n[h]+0, (k[h] == "" ? "-" : k[h]) }
+  /^(!!|## )/ { print }'

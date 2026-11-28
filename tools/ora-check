@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""ora-check: confronta l'orologio locale con uno o più time server NTP, in sola lettura (non tocca l'orologio).
+
+Uso: ora-check [--tz Europe/Rome] [server ...]
+  server  default: $ORA_SERVER (separati da spazi) oppure ntp1.inrim.it ntp2.inrim.it ntp.inrim.it
+  --tz    fuso in cui mostrare l'ora (default: $ORA_TZ, poi il fuso del sistema)
+
+Per ogni server: stratum, scarto (positivo = orologio locale indietro), tempo di andata e ritorno. Verdetto OK se
+|scarto| è entro metà del tempo di andata e ritorno più 0,5 s. Exit 0 = almeno un server risponde e tutti quelli
+che rispondono sono OK; 1 = orologio sospetto; 2 = nessun server raggiungibile (rete, UDP 123 filtrato).
+"""
+import os, socket, struct, sys, time
+from datetime import datetime, timezone
+
+NTP_EPOCH = 2208988800
+TOLL = 0.5
+
+
+def query(host, timeout=3.0):
+    pkt = b"\x23" + 47 * b"\0"  # LI=0, versione 4, modo 3 (client)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        t0 = time.time()
+        s.sendto(pkt, (host, 123))
+        data, _ = s.recvfrom(48)
+        t3 = time.time()
+    if len(data) < 48:
+        raise ValueError("risposta corta")
+    stratum = data[1]
+    if stratum == 0:
+        raise ValueError("kiss-of-death (stratum 0)")
+    rx_s, rx_f, tx_s, tx_f = struct.unpack("!IIII", data[32:48])
+    t1 = rx_s - NTP_EPOCH + rx_f / 2**32
+    t2 = tx_s - NTP_EPOCH + tx_f / 2**32
+    offset = ((t1 - t0) + (t2 - t3)) / 2
+    delay = (t3 - t0) - (t2 - t1)
+    return stratum, offset, delay
+
+
+def main(argv):
+    tzname = os.environ.get("ORA_TZ")
+    if "--tz" in argv:
+        i = argv.index("--tz"); tzname = argv[i + 1]; del argv[i:i + 2]
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip()); return 0
+    servers = argv or os.environ.get("ORA_SERVER", "ntp1.inrim.it ntp2.inrim.it ntp.inrim.it").split()
+    now = datetime.now(timezone.utc)
+    if tzname:
+        from zoneinfo import ZoneInfo
+        loc = now.astimezone(ZoneInfo(tzname))
+    else:
+        loc = now.astimezone()
+    print(f"UTC    {now:%Y-%m-%dT%H:%M:%SZ}")
+    print(f"locale {loc:%Y-%m-%d %H:%M:%S %Z} ({loc:%A})")
+    ok = bad = 0
+    for h in servers:
+        try:
+            st, off, dl = query(h)
+        except Exception as e:  # noqa: BLE001
+            print(f"{h:22} non raggiungibile: {e}")
+            continue
+        good = abs(off) <= dl / 2 + TOLL
+        ok += good; bad += not good
+        print(f"{h:22} stratum {st:2}  scarto {off * 1000:+8.0f} ms  andata/ritorno {dl * 1000:5.0f} ms  "
+              f"{'OK' if good else 'SOSPETTO'}")
+    if ok + bad == 0:
+        print("nessun server raggiungibile: verifica di rete (UDP 123) o server diversi"); return 2
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

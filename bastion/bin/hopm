@@ -1,0 +1,65 @@
+#!/bin/bash
+# hopm - stesso comando (o script) su più host via hop, output etichettato e riepilogo.
+# Sorgente: kit, bastion/bin/hopm -> ~/scripts/bin/hopm sui bastion.
+#
+#   hopm [-f file | -H "h1 h2"] [-P N] [-T sec] [-o] -- <comando ...>
+#   hopm [-f file | -H "h1 h2"] [-P N] [-T sec] [-o] -s [arg ...] < script.sh
+#     -f file   host da file: uno o più per riga, '#' commenta (stesso formato di hosts.txt)
+#     -H lista  host separati da spazio
+#     -P N      host in parallelo (default 1 = sequenziale)
+#     -T sec    timeout per host (default 120)
+#     -o        solo l'esito per host (senza le righe "host | output")
+#     -s        esegue lo script letto da stdin su ogni host (hop -s)
+# Si ferma subito se la chiave di hop non è sbloccata (rc 254): niente tentativi a raffica.
+# Exit: 0 se tutti rc=0, altrimenti 1.
+set -u
+HOP="$(dirname "$(readlink -f "$0")")/hop"
+usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+hosts=(); par=1; to=120; quiet=0; script=0
+while getopts ":f:H:P:T:osh" o; do
+  case $o in
+    f) read -ra hosts <<<"$(sed 's/#.*//; s/\r//' "$OPTARG" | tr '\n' ' ')" ;;
+    H) read -ra hosts <<<"$OPTARG" ;;
+    P) par=$OPTARG ;; T) to=$OPTARG ;; o) quiet=1 ;; s) script=1 ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND-1)); [ "${1:-}" = "--" ] && shift
+[ ${#hosts[@]} -gt 0 ] || usage
+[ "$script" -eq 1 ] || [ $# -gt 0 ] || usage
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+[ "$script" -eq 1 ] && cat > "$tmp/script"
+
+run_one() {
+  local h=$1; shift
+  if [ "$script" -eq 1 ]; then timeout "$to" "$HOP" -s "$h" "$@" < "$tmp/script" > "$tmp/$h.out" 2>&1
+  else timeout "$to" "$HOP" -n "$h" "$@" > "$tmp/$h.out" 2>&1; fi
+  local rc=$?; echo $rc > "$tmp/$h.rc"; [ $rc -eq 254 ] && touch "$tmp/STOP"
+}
+
+i=0
+for h in "${hosts[@]}"; do
+  [ -e "$tmp/STOP" ] && break
+  run_one "$h" "$@" &
+  (( ++i % par == 0 )) && wait
+done
+wait
+
+ok=0; ko=0
+for h in "${hosts[@]}"; do
+  if [ ! -e "$tmp/$h.rc" ]; then echo "== $h NON ESEGUITO"; ((ko++)); continue; fi
+  rc=$(cat "$tmp/$h.rc")
+  [ "$quiet" -eq 1 ] || sed "s|^|$h \| |" "$tmp/$h.out"
+  case $rc in
+    0) echo "== $h OK"; ((ok++)) ;;
+    124) echo "== $h TIMEOUT (${to}s)"; ((ko++)) ;;
+    254) echo "== $h CHIAVE NON SBLOCCATA"; ((ko++)) ;;
+    255) echo "== $h ERRORE SSH (host giù / chiave rifiutata)"; ((ko++)) ;;
+    *) echo "== $h rc=$rc"; ((ko++)) ;;
+  esac
+done
+[ -e "$tmp/STOP" ] && echo "!! FERMATO: chiave hop non sbloccata (sblocca la passphrase e riprova)"
+echo "## RIEPILOGO: OK=$ok KO=$ko su ${#hosts[@]}"
+[ "$ko" -eq 0 ]

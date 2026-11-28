@@ -1,0 +1,44 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(ssh:*)",
+      "Bash(scp:*)",
+      "Bash(sftp:*)",
+      "Bash(rsync:*)",
+      "Read(~/.ssh/**)",
+      "Bash(gpg:*)",
+      "Bash(gpg2:*)",
+      "Bash(gpgconf:*)",
+      "Bash(gpg-connect-agent:*)",
+      "Bash(rxm open:*)",
+      "Bash(rxm vault:*)",
+      "Bash(rxm gen-ssh:*)",
+      "Bash(rxm key gen:*)",
+      "Bash(rxm key deploy:*)",
+      "Bash(rxm key revoke:*)",
+      "Bash(*tools/rxm open*)",
+      "Bash(*tools/rxm vault*)",
+      "Bash(*tools/rxm gen-ssh*)",
+      "Bash(*tools/rxm key gen*)",
+      "Bash(*tools/rxm key deploy*)",
+      "Bash(*tools/rxm key revoke*)",
+      "Bash(rapi open:*)",
+      "Bash(*tools/rapi open*)",
+      "Read(~/.rx/keys/**)",
+      "Read(~/.rx/agents/**)",
+      "Read(~/.rx/api/**)",
+      "Read(~/.rx/vault.gpg)",
+      "Read(/dev/shm/rxvault.*)"
+    ],
+    "ask": [
+      "Bash(rx:*)",
+      "Bash(rapi read:*)",
+      "Bash(rapi send:*)"
+    ],
+    "allow": [
+      "Bash(rxm status:*)",
+      "Bash(rapi status:*)",
+      "Bash(rapi policy:*)"
+    ]
+  }
+}

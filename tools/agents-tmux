@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# agents-tmux — sessione tmux "agents": finestra "regia" con Claude Code dalla radice del repo.
+# Le deleghe (tools/agents/delega) aprono qui una finestra ciascuna, solo quando servono.
+# Uso: agents-tmux [cartella]   (default: la radice del repo che contiene questo script)
+# Se la sessione esiste già si collega e basta. Staccarsi: Ctrl+B, poi D. Finestre: Ctrl+B, poi W.
+# Regole: CONTRIBUTING.md, "Più agenti: regia e deleghe"; procedura: skill regia.
+set -euo pipefail
+
+SESSION="agents"
+WINDOW="regia"
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+DIR=$(cd "${1:-$here/..}" && pwd)
+
+command -v tmux >/dev/null 2>&1 || { echo "manca tmux: sudo apt install tmux" >&2; exit 2; }
+
+if ! tmux has-session -t "=$SESSION" 2>/dev/null; then
+    tmux new-session -d -s "$SESSION" -n "$WINDOW" -c "$DIR"
+    # Shell nel pannello e comando inviato dopo: se l'agente esce, il pannello resta aperto.
+    if command -v claude >/dev/null 2>&1; then
+        tmux send-keys -t "=$SESSION:$WINDOW" 'claude' Enter
+    else
+        tmux send-keys -t "=$SESSION:$WINDOW" \
+            "echo 'claude non trovato: vedi tools/SETUP-WSL.md, poi lancia claude qui'" Enter
+    fi
+fi
+
+if [ -n "${TMUX:-}" ]; then
+    tmux switch-client -t "=$SESSION"
+else
+    tmux attach-session -t "=$SESSION"
+fi

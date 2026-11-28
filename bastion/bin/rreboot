@@ -1,0 +1,47 @@
+#!/bin/bash
+# rreboot - reboot controllato via hop (MODIFICA).
+#   rreboot -f file [-y] [-W min]     host sulla stessa riga: in sequenza (il successivo parte quando il
+#                                     precedente è tornato su); righe diverse: in parallelo
+#   rreboot -H "h1 h2" [-y] [-W min]  un solo gruppo, in sequenza
+# Senza -y: simulazione (mostra il piano, nessun reboot). Salta un host con dnf/yum in corso; aspetta il
+# nuovo boot_id fino a -W minuti (default 10); se un host non torna, il resto del suo gruppo si ferma.
+# Per host tornato su stampa il kernel in uso (verdetto completo: kcheck).
+set -u
+BIN=$(dirname "$(readlink -f "$0")"); HOP="$BIN/hop"
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+groups=(); yes=0; wmin=10
+while getopts ":f:H:yW:h" o; do
+  case $o in
+    f) mapfile -t groups < <(sed 's/#.*//; s/\r//' "$OPTARG" | grep -v '^[[:space:]]*$') ;;
+    H) groups=("$OPTARG") ;; y) yes=1 ;; W) wmin=$OPTARG ;; *) usage ;;
+  esac
+done
+[ ${#groups[@]} -gt 0 ] || usage
+
+r()   { timeout 20 "$HOP" -n "$1" "$2" 2>/dev/null; }
+log() { echo "$(date +%T) $1 $2"; }
+
+if [ "$yes" -eq 0 ]; then
+  echo "SIMULAZIONE (nessun reboot): ${#groups[@]} gruppi in parallelo; rilancia con -y per eseguire."
+  i=0; for g in "${groups[@]}"; do i=$((i+1)); echo "  gruppo $i (in sequenza): $g"; done
+  exit 0
+fi
+
+reboot_wait() {
+  local h=$1 bid new i
+  bid=$(r "$h" 'cat /proc/sys/kernel/random/boot_id') && [ -n "$bid" ] || { log "$h" DOWN; return 1; }
+  [ -n "$(r "$h" 'pgrep -x "dnf|yum|dnf-automatic"')" ] && { log "$h" "BUSY: dnf/yum in corso, salto"; return 1; }
+  r "$h" 'systemd-run --on-active=5 systemctl reboot' >/dev/null
+  log "$h" REBOOT
+  for i in $(seq $((wmin * 6))); do
+    sleep 10
+    new=$(r "$h" 'cat /proc/sys/kernel/random/boot_id')
+    [ -n "$new" ] && [ "$new" != "$bid" ] && { log "$h" "UP kernel=$(r "$h" 'uname -r')"; return 0; }
+  done
+  log "$h" "TIMEOUT: non tornato entro ${wmin} min"; return 1
+}
+
+for g in "${groups[@]}"; do
+  ( for h in $g; do reboot_wait "$h" || { log "$h" "gruppo fermato: [$g]"; break; }; done ) &
+done
+wait

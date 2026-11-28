@@ -1,0 +1,550 @@
+#!/usr/bin/env bash
+# rxm: sessioni master ssh (ControlMaster) verso bastion e apparati in routing diretto.
+#   rxm status [nome|cliente|all]       stato delle master (sola lettura)
+#   rxm open   [nome|cliente|all]       apre le master chiuse (solo da terminale): chiave del cliente (auth=key),
+#                                       chiave propria della master (auth=key:<file>:<utente>, passphrase a terminale)
+#                                       o password dal vault (auth=password, passphrase del vault UNA volta)
+#   rxm close  <nome|cliente|all>       chiude le master (ssh -O exit)
+#   rxm key gen <cliente>               crea ~/.rx/keys/<cliente>_ed25519 (solo da terminale, mai sovrascritta)
+#   rxm key deploy <nome>               installa la chiave in authorized_keys sul bastion, via master aperta (terminale)
+#   rxm key revoke <nome>               rimuove la chiave da authorized_keys sul bastion (terminale)
+#   rxm key status [nome|cliente|all]   impronta locale e presenza sul bastion (sola lettura)
+#   rxm proxy up|down [nome|cliente|all] inoltra in ~/.rx/agents/<nome>.sock l'agent keychain del bastion (hop),
+#                                       via master aperta: la chiave resta sul bastion, la WSL chiede solo firme
+#   rxm hostkeys [--force] <fqdn>...    legge sul target via hop le host key (tutti i tipi) e le registra in
+#                                       ~/.rx/known_hosts.<master>; chiave cambiata: si ferma (rc 5), --force da terminale
+#   rxm gen-ssh                         genera ~/.ssh/rx_masters.conf dalla lista master
+#   rxm vault init|edit                 crea/modifica il vault (~/.rx/vault.gpg, GPG simmetrico, nessuna cache)
+# Lista master: ~/.rx/masters.tsv   nome<TAB>ip<TAB>profilo<TAB>ttl<TAB>cliente[<TAB>auth[<TAB>via]]
+#               auth: password (default) | key (chiave del cliente) | key:<file>:<utente> = chiave ~/.rx/keys/<file>
+#               (data da altri, es. account applicativo su un target dietro via; l'installa l'operatore, 600) e
+#               login come <utente>; se ha passphrase la chiede ssh a terminale.
+#               via = nome di un'altra master (un solo salto, senza via a sua volta): la master si apre con ProxyJump
+#               attraverso quella, che deve essere già aperta (es. apparato raggiungibile solo dal bastion).
+#               Con via la colonna auth va scritta esplicitamente (i TAB vuoti consecutivi non si distinguono).
+# Chiavi:       ~/.rx/keys.tsv      cliente<TAB>from<TAB>opzioni[<TAB>utente]   (utente sul bastion, default $USER)
+#               es. demo  10.99.0.0/24  restrict,port-forwarding,pty
+# Vault (in chiaro solo in RAM):    nome<TAB>utente<TAB>password   (solo per le master auth=password)
+# La password arriva a ssh tramite SSH_ASKPASS che legge da una FIFO: mai in argv, env o su disco.
+# La chiave del cliente la usa solo rxm (mai in ~/.ssh/config): rx riusa la master, non apre sessioni da solo.
+# La passphrase della chiave di hop sui bastion resta manuale (fuori da rxm).
+set -euo pipefail
+RXDIR="$HOME/.rx"
+MASTERS="${RX_MASTERS:-$RXDIR/masters.tsv}"
+KEYCONF="${RX_KEYCONF:-$RXDIR/keys.tsv}"
+KEYDIR="$RXDIR/keys"
+AGDIR="${RX_AGENTS:-$RXDIR/agents}"
+INVENTORY="${RX_INVENTORY:-$RXDIR/inventory.tsv}"
+RXLOG="$RXDIR/rx.log"
+VAULT="${RX_VAULT:-$RXDIR/vault.gpg}"
+CMDIR="$RXDIR/cm"
+SSHCONF="$HOME/.ssh/rx_masters.conf"
+umask 077
+
+die() { echo "rxm: $*" >&2; exit 2; }
+need_tty() { [[ -t 0 && -t 1 ]] || die "'$1' va lanciato a mano da un terminale"; }
+usage() { sed -n '2,/^# Lista master/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
+
+# righe della lista master che corrispondono al selettore (nome, ip, cliente o all)
+select_masters() {
+  local sel="${1:-all}"
+  [[ -f "$MASTERS" ]] || die "lista master assente: $MASTERS"
+  awk -F'\t' -v s="$sel" '!/^#/ && NF>=5 && (s=="all" || $1==s || $2==s || $5==s)' "$MASTERS"
+}
+
+valid_row() {   # niente valori che possano iniettare direttive nella config ssh
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ && "$2" =~ ^[0-9.]+$ && "$3" =~ ^(default|legacy-rsa|legacy-dh)$ && "$4" =~ ^[0-9]+[smhd]?$ \
+     && "$5" =~ ^[a-z0-9_-]+$ && "${6:-password}" =~ ^(key|password|key:[A-Za-z0-9_][A-Za-z0-9._-]*:[A-Za-z0-9_][A-Za-z0-9._-]*)$ && "${7:-}" =~ ^([A-Za-z0-9._-]+)?$ \
+     && "${7:-}" != "$1" ]]
+}
+
+# via valida: una master esistente (per nome), diversa dalla riga, senza via a sua volta (un solo salto)
+via_ok() {   # nome via
+  [[ -z "$2" ]] && return 0
+  local r; r=$(awk -F'\t' -v v="$2" '!/^#/ && NF>=5 && $1==v' "$MASTERS")
+  [[ -n "$r" ]] || { echo "$1: via '$2' non è una master in $MASTERS" >&2; return 1; }
+  [[ -z "$(cut -f7 <<<"$r")" ]] || { echo "$1: via '$2' ha a sua volta una via (ammesso un solo salto)" >&2; return 1; }
+}
+
+is_open() { ssh -o ControlPath="$CMDIR/$1" -O check "$1" >/dev/null 2>&1; }
+
+key_path() { [[ "$1" =~ ^[a-z0-9_-]+$ ]] || die "cliente non valido: $1"; echo "$KEYDIR/$1_ed25519"; }
+
+# from<TAB>opzioni<TAB>utente del cliente da keys.tsv; niente riga = niente chiave
+key_conf() {
+  [[ -f "$KEYCONF" ]] || die "configurazione chiavi assente: $KEYCONF"
+  local from opts user
+  IFS=$'\t' read -r from opts user < <(awk -F'\t' -v c="$1" '!/^#/ && $1==c {print $2"\t"$3"\t"$4; exit}' "$KEYCONF") || true
+  [[ -n "${from:-}" ]] || die "nessuna riga per '$1' in $KEYCONF (from= obbligatorio)"
+  opts="${opts:-restrict,port-forwarding,pty}"; user="${user:-$USER}"
+  [[ "$from" =~ ^[0-9./,*]+$ ]] || die "from non valido per '$1': $from"
+  [[ "$opts" =~ ^[a-z,-]+$ ]] || die "opzioni non valide per '$1': $opts"
+  [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || die "utente non valido per '$1': $user"
+  printf '%s\t%s\t%s\n' "$from" "$opts" "$user"
+}
+
+key_user() { local c; c=$(key_conf "$1"); echo "${c##*$'\t'}"; }
+
+# chi possiede la chiave, per il commento: con utenti condivisi sul target (es. un utente di servizio condiviso) è l'unico modo di
+# riconoscere in authorized_keys di chi è una riga. Mail di git, altrimenti utente@host locale.
+key_owner() {
+  local o; o=$(git config --global user.email 2>/dev/null || true)
+  [[ "$o" =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]] || o="$USER@$(hostname -s)"
+  echo "$o"
+}
+
+# esegue uno script bash sul bastion attraverso la master aperta (mai una connessione nuova)
+on_master() {
+  ssh -o ControlPath="$CMDIR/$1" -o ControlMaster=no -o BatchMode=yes "$1" 'bash -s' <<<"$2"
+}
+
+# riga della master: nome ip prof ttl client auth (auth normalizzato)
+master_row() {
+  local rows n; rows=$(select_masters "$1"); n=$(grep -c . <<<"$rows" || true)
+  [[ "$n" -eq 1 ]] || die "'$1' deve indicare una sola master (trovate: $n)"
+  awk -F'\t' -v OFS='\t' '{if ($6=="") $6="password"; if ($7=="") $7="-"; print $1,$2,$3,$4,$5,$6,$7}' <<<"$rows"
+}
+
+cmd_status() {
+  local rows; rows=$(select_masters "${1:-all}")
+  [[ -n "$rows" ]] || die "nessuna master per '${1:-all}'"
+  printf '%-18s %-16s %-6s %-6s %-8s %-6s %-11s %s\n' NOME IP CLIENTE TTL AUTH STATO "APERTA DA" PROXY
+  while IFS=$'\t' read -r name ip prof ttl client auth via _; do
+    local st="chiusa" since="-" px="-"
+    if is_open "$name"; then
+      st="aperta"
+      [[ -f "$CMDIR/$name.opened" ]] && since=$(date -d "@$(cat "$CMDIR/$name.opened")" '+%d/%m %H:%M')
+    fi
+    if [[ -n "${via:-}" ]]; then px="via $via"
+    elif is_hop_bastion "$ip"; then px=$(proxy_state "$name"); fi
+    printf '%-18s %-16s %-6s %-6s %-8s %-6s %-11s %s\n' "$name" "$ip" "$client" "$ttl" "${auth:-password}" "$st" "$since" "$px"
+  done <<<"$rows"
+  echo "(TTL = ControlPersist: la master si chiude dopo TTL senza connessioni attive)"
+  echo "(PROXY: on | off | locked = keychain non sbloccato | stale = socket morto, rifare 'rxm proxy up'"
+  echo "        | via <master> = aperta con ProxyJump attraverso quella master)"
+}
+
+# --- proxy: agent keychain del bastion inoltrato in locale ----------------------------------------------------------
+
+# la master fa da bastion hop se in inventario c'è almeno un host con quel bastion (niente switch -net, niente '-')
+is_hop_bastion() { [[ -f "$INVENTORY" ]] && awk -F'\t' -v ip="$1" '!/^#/ && $2==ip {f=1; exit} END{exit !f}' "$INVENTORY"; }
+
+rxlog() { mkdir -p "$RXDIR"; printf '%s\t-\trxm\t%s\n' "$(date -Is)" "$*" >> "$RXLOG"; }
+
+agent_fps() { SSH_AUTH_SOCK="$1" timeout 5 ssh-add -l 2>/dev/null | awk '{print $2}' | sort | paste -sd, -; }
+
+proxy_state() {   # on | off | locked | stale
+  local sock="$AGDIR/$1.sock" rc=0
+  [[ -S "$sock" ]] || { [[ -e "$AGDIR/$1.path" ]] && echo stale || echo off; return 0; }
+  SSH_AUTH_SOCK="$sock" timeout 5 ssh-add -l >/dev/null 2>&1 || rc=$?
+  case $rc in 0) echo on ;; 1) echo locked ;; *) echo stale ;; esac
+}
+
+# sul bastion: socket dell'agent keychain che risponde. Stampa STATO<TAB>percorso<TAB>impronte
+proxy_remote() {
+  on_master "$1" "$(cat <<'EOF'
+locked=""
+for f in ~/.keychain/"$(hostname)"-sh ~/.keychain/"$(hostname -s)"-sh ~/.keychain/"$(hostname -f 2>/dev/null)"-sh; do
+  [ -f "$f" ] || continue
+  s=$(grep -o 'SSH_AUTH_SOCK=[^;]*' "$f" | head -1 | cut -d= -f2)
+  [ -S "$s" ] && [ -O "$s" ] || continue
+  out=$(SSH_AUTH_SOCK="$s" ssh-add -l 2>/dev/null); rc=$?
+  if [ $rc -eq 0 ]; then printf 'OK\t%s\t%s\n' "$s" "$(echo "$out" | awk '{print $2}' | sort | paste -sd, -)"; exit 0; fi
+  [ $rc -eq 1 ] && locked="$s"
+done
+if [ -n "$locked" ]; then printf 'LOCKED\t%s\t-\n' "$locked"; else printf 'NOAGENT\t-\t-\n'; fi
+EOF
+)"
+}
+
+proxy_down_one() {   # nome [quiet]
+  local name="$1" sock="$AGDIR/$1.sock" pathf="$AGDIR/$1.path" rpath t n=0
+  for t in "$CMDIR/t.$name."*; do   # master verso i target aperte da rx via proxy
+    [[ -S "$t" ]] || continue
+    ssh -o ControlPath="$t" -O exit target >/dev/null 2>&1 && n=$((n+1)); rm -f "$t"
+  done
+  (( n == 0 )) || [[ -n "${2:-}" ]] || echo "$name: chiuse $n master verso i target"
+  if [[ -f "$pathf" ]]; then
+    rpath=$(cat "$pathf")
+    is_open "$name" && ssh -o ControlPath="$CMDIR/$name" -O cancel -L "$sock:$rpath" "$name" 2>/dev/null || true
+  fi
+  [[ -e "$sock" || -e "$pathf" ]] && { rm -f "$sock" "$pathf"; rxlog "proxy down $name"; [[ -n "${2:-}" ]] || echo "$name: proxy tolto"; return 0; }
+  [[ -n "${2:-}" ]] || echo "$name: proxy già spento"
+}
+
+proxy_up_one() {   # nome ip
+  local name="$1" ip="$2" sock="$AGDIR/$1.sock" pathf="$AGDIR/$1.path" r st rpath fps lfps
+  is_hop_bastion "$ip" || { echo "$name: non è un bastion hop in $INVENTORY, salto"; return 0; }
+  is_open "$name" || { echo "$name: master chiusa: l'utente deve lanciare 'rxm open $name'" >&2; return 4; }
+  (( ${#sock} <= 100 )) || { echo "$name: percorso del socket troppo lungo (${#sock} > 100, limite dei socket Unix): $sock" >&2; return 1; }
+  r=$(proxy_remote "$name") || { echo "$name: lettura dell'agent sul bastion fallita" >&2; return 1; }
+  IFS=$'\t' read -r st rpath fps <<<"$r"
+  case "$st" in
+    OK) ;;
+    LOCKED)  echo "$name: keychain non sbloccato (agent senza chiavi): sblocco hop a mano sul bastion ($ip)" >&2; return 3 ;;
+    *)       echo "$name: nessun agent keychain attivo: sblocco hop a mano sul bastion ($ip)" >&2; return 3 ;;
+  esac
+  [[ "$rpath" =~ ^/tmp/ssh-[A-Za-z0-9]+/agent\.[0-9]+$ ]] || { echo "$name: percorso del socket inatteso: $rpath" >&2; return 1; }
+  if [[ -f "$pathf" && "$(cat "$pathf")" == "$rpath" && "$(proxy_state "$name")" == on ]]; then
+    echo "$name: proxy già attivo ($fps)"; return 0
+  fi
+  proxy_down_one "$name" quiet
+  mkdir -p "$AGDIR"; chmod 700 "$AGDIR"
+  ssh -o ControlPath="$CMDIR/$name" -O forward -L "$sock:$rpath" "$name" >/dev/null 2>&1 ||
+    { echo "$name: inoltro del socket rifiutato (AllowStreamLocalForwarding? opzioni in authorized_keys?)" >&2; return 1; }
+  printf '%s\n' "$rpath" > "$pathf"
+  lfps=$(agent_fps "$sock")
+  if [[ "$lfps" != "$fps" ]]; then
+    proxy_down_one "$name" quiet
+    echo "$name: verifica fallita (impronte locali '$lfps' diverse da quelle del bastion '$fps'), proxy tolto" >&2; return 1
+  fi
+  rxlog "proxy up $name $fps"
+  echo "$name: proxy attivo, $sock -> $rpath ($fps)"
+}
+
+# --- host key dei target, lette per la strada fidata (hop dal bastion) ---------------------------------------------
+
+hk_fps() { ssh-keygen -lf <(printf '%s\n' "$1") 2>/dev/null | awk '{print $2, $NF}' | paste -sd' ' -; }
+
+hostkeys_one() {   # fqdn [force]
+  local h="$1" force="${2:-}" bip master out rc=0 keys file cur gone
+  [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z0-9.-]+$ ]] || { echo "$h: serve l'FQDN" >&2; return 2; }
+  bip=$(awk -F'\t' -v h="$h" '!/^#/ && $1==h {print $2; exit}' "$INVENTORY" 2>/dev/null)
+  [[ -n "$bip" ]] || { echo "$h: non in $INVENTORY" >&2; return 3; }
+  [[ "$bip" =~ ^[0-9.]+$ ]] || { echo "$h: bastion '$bip' non è un bastion hop (diretto o bastion stesso)" >&2; return 2; }
+  master=$(awk -F'\t' -v ip="$bip" '!/^#/ && $2==ip {print $1; exit}' "$MASTERS")
+  [[ -n "$master" ]] || { echo "$h: nessuna master per il bastion $bip in $MASTERS" >&2; return 3; }
+  is_open "$master" || { echo "$h: master '$master' chiusa: l'utente deve lanciare 'rxm open $master'" >&2; return 4; }
+  out=$(on_master "$master" "${RX_HOP:-~/scripts/bin/hop} $h 'cat /etc/ssh/ssh_host_*_key.pub' </dev/null" 2>&1) || rc=$?
+  keys=$(grep -E '^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]+=*( |$)' <<<"$out" \
+         | awk -v h="$h" '{print h, $1, $2}' | sort -u || true)
+  if [[ -z "$keys" ]]; then
+    echo "$h: nessuna host key letta via hop su $master (rc=$rc): $(grep . <<<"$out" | tail -1)" >&2
+    [[ $rc -eq 254 ]] && echo "  keychain non sbloccato su $master: sblocco hop a mano" >&2
+    return 1
+  fi
+  file="$RXDIR/known_hosts.$master"; touch "$file"; chmod 600 "$file"
+  cur=$(awk -v h="$h" '$1==h {print $1, $2, $3}' "$file" | sort -u)
+  if [[ "$cur" == "$keys" ]]; then echo "$h: host key invariate ($(hk_fps "$keys"))"; return 0; fi
+  gone=$(comm -23 <(printf '%s\n' "$cur" | grep .) <(printf '%s\n' "$keys") || true)
+  if [[ -n "$gone" ]]; then
+    echo "$h: ATTENZIONE, host key registrate DIVERSE da quelle lette sul target via hop" >&2
+    echo "  registrate: $(hk_fps "$cur")" >&2
+    echo "  sul target: $(hk_fps "$keys")" >&2
+    [[ "$force" == force ]] || { echo "  nessuna modifica: verifica (reinstallazione?) e rilancia da terminale con --force" >&2; return 5; }
+    need_tty "rxm hostkeys --force"
+  fi
+  { awk -v h="$h" '$1!=h' "$file"; printf '%s\n' "$keys"; } > "$file.new" && mv "$file.new" "$file"
+  echo "$h: registrate in $file: $(hk_fps "$keys")"
+  rxlog "hostkeys $h $master $(hk_fps "$keys")"
+}
+
+cmd_hostkeys() {
+  local force="" rc=0 h
+  [[ "${1:-}" == --force ]] && { force=force; shift; }
+  [[ $# -ge 1 ]] || die "uso: rxm hostkeys [--force] <fqdn>..."
+  for h in "$@"; do hostkeys_one "$h" "$force" || rc=$?; done
+  return $rc
+}
+
+cmd_proxy() {
+  local sub="${1:-}" sel="${2:-all}" rows rc=0
+  [[ "$sub" == up || "$sub" == down ]] || die "uso: rxm proxy up|down [nome|cliente|all]"
+  rows=$(select_masters "$sel"); [[ -n "$rows" ]] || die "nessuna master per '$sel'"
+  while IFS=$'\t' read -r name ip prof ttl client auth _; do
+    [[ -n "$name" ]] || continue
+    if [[ "$sub" == up ]]; then proxy_up_one "$name" "$ip" || rc=$?
+    else is_hop_bastion "$ip" && proxy_down_one "$name"; fi
+  done <<<"$rows"
+  return $rc
+}
+
+cmd_close() {
+  [[ -n "${1:-}" ]] || die "uso: rxm close <nome|cliente|all>"
+  local rows; rows=$(select_masters "$1")
+  while IFS=$'\t' read -r name ip _ _ _ _; do
+    [[ -n "$name" ]] || continue
+    [[ -e "$AGDIR/$name.path" || -e "$AGDIR/$name.sock" ]] && proxy_down_one "$name"
+    if is_open "$name"; then
+      ssh -o ControlPath="$CMDIR/$name" -O exit "$name" 2>/dev/null && echo "$name: chiusa"
+      rm -f "$CMDIR/$name.opened"
+    else
+      echo "$name: già chiusa"
+    fi
+  done <<<"$rows"
+}
+
+decrypt_vault() {   # stampa il vault in chiaro su stdout (passphrase via pinentry, senza cache)
+  [[ -f "$VAULT" ]] || die "vault assente: $VAULT (crealo con 'rxm vault init')"
+  GPG_TTY=$(tty) gpg --quiet --no-symkey-cache --decrypt "$VAULT"
+}
+
+# Salto attraverso la master <via>: SOLO riuso del suo socket (ControlMaster=no, BatchMode=yes), mai una connessione
+# nuova verso il bastion. Se la master di via cade, il salto fallisce invece di autenticarsi: la password del target
+# non può finire al bastion. Uso: jump_cmd <via> <cmdir> (cmdir letterale, es. ~/.rx/cm in rx_masters.conf).
+jump_cmd() {
+  printf 'ssh -o ControlPath=%s/%s -o ControlMaster=no -o BatchMode=yes -W %%h:%%p %s' "$2" "$1" "$1"
+}
+
+open_with_key() {   # nome ip ttl client via [auth key:<file>:<utente>]
+  local name="$1" ip="$2" ttl="$3" client="$4" via="${5:-}" auth="${6:-key}" key user rc=0 jump=() batch=yes
+  if [[ "$auth" == key:* ]]; then   # chiave propria della master: passphrase eventuale a terminale (BatchMode=no)
+    IFS=: read -r _ key user <<<"$auth"; key="$KEYDIR/$key"; batch=no
+    [[ -f "$key" ]] || { echo "$name: chiave assente ($key): la installa l'operatore (install -m 600 ...)" >&2; return 1; }
+  else
+    key=$(key_path "$client"); user=$(key_user "$client")
+    [[ -f "$key" ]] || { echo "$name: chiave assente ($key): 'rxm key gen $client' e 'rxm key deploy $name'" >&2; return 1; }
+  fi
+  [[ -n "$via" ]] && jump=(-o ProxyCommand="$(jump_cmd "$via" "$CMDIR")")
+  ssh -fN -l "$user" -o HostName="$ip" "${jump[@]}" -i "$key" -o IdentitiesOnly=yes -o IdentityAgent=none \
+      -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode="$batch" -o NumberOfPasswordPrompts=1 \
+      -o ControlMaster=yes -o ControlPath="$CMDIR/$name" -o ControlPersist="$ttl" \
+      -o ConnectTimeout=15 -o StrictHostKeyChecking=yes "$name" </dev/null || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    date +%s > "$CMDIR/$name.opened"; echo "$name: aperta con chiave ($user@$ip)"
+  else
+    echo "$name: apertura con chiave FALLITA (rc=$rc). Chiave installata? 'rxm key status $name' (da master aperta)" >&2
+  fi
+}
+
+open_with_password() {   # nome ip ttl vault askpass via
+  local name="$1" ip="$2" ttl="$3" vault="$4" askpass="$5" via="${6:-}" user pw fifo writer rc=0 jump=()
+  IFS=$'\t' read -r _ user pw < <(awk -F'\t' -v n="$name" '$1==n' <<<"$vault") || true
+  [[ -n "${user:-}" && -n "${pw:-}" ]] || { echo "$name: voce assente nel vault, salto" >&2; return 1; }
+  [[ -n "$via" ]] && jump=(-o ProxyCommand="$(jump_cmd "$via" "$CMDIR")")
+  fifo=$(mktemp -u "$CMDIR/.fifo.XXXXXX"); mkfifo -m 600 "$fifo"
+  printf '%s\n' "$pw" > "$fifo" &
+  writer=$!
+  # Un solo tentativo di password: un errore non deve contare più volte per i lockout.
+  SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force RXM_FIFO="$fifo" \
+    ssh -fN -l "$user" -o HostName="$ip" "${jump[@]}" \
+        -o ControlMaster=yes -o ControlPath="$CMDIR/$name" -o ControlPersist="$ttl" -o NumberOfPasswordPrompts=1 \
+        -o ConnectTimeout=15 -o StrictHostKeyChecking=yes "$name" </dev/null || rc=$?
+  kill "$writer" 2>/dev/null || true; wait "$writer" 2>/dev/null || true; rm -f "$fifo"
+  unset pw
+  if [[ $rc -eq 0 ]]; then
+    date +%s > "$CMDIR/$name.opened"; echo "$name: aperta ($user@$ip)"
+  else
+    echo "$name: apertura FALLITA (rc=$rc). Host key nuova? Collegati una volta a mano: ssh $name" >&2
+  fi
+}
+
+cmd_open() {
+  need_tty "rxm open"
+  local rows; rows=$(select_masters "${1:-all}")
+  [[ -n "$rows" ]] || die "nessuna master per '${1:-all}'"
+  local todo="" need_vault=0
+  while IFS=$'\t' read -r name ip prof ttl client auth via _; do
+    auth="${auth:-password}"; via="${via:-}"
+    valid_row "$name" "$ip" "$prof" "$ttl" "$client" "$auth" "$via" || { echo "$name: riga non valida in $MASTERS, salto" >&2; continue; }
+    via_ok "$name" "$via" || continue
+    if is_open "$name"; then echo "$name: già aperta"; continue; fi
+    todo+="$name"$'\t'"$ip"$'\t'"$ttl"$'\t'"$client"$'\t'"$auth"$'\t'"${via:--}"$'\n'
+    [[ "$auth" == password ]] && need_vault=1
+  done <<<"$rows"
+  [[ -n "$todo" ]] || return 0
+  mkdir -p "$CMDIR"; chmod 700 "$CMDIR"
+  local vault="" askpass="$CMDIR/.askpass"
+  if [[ $need_vault -eq 1 ]]; then
+    vault=$(decrypt_vault) || die "decifratura del vault fallita"
+    # Risponde solo alle richieste di password: conferme host key e passphrase di chiavi vengono rifiutate.
+    printf '%s\n' '#!/bin/sh' 'case "$1" in *assword*) cat "$RXM_FIFO";; *) exit 1;; esac' > "$askpass"
+    chmod 700 "$askpass"
+  fi
+  # in ordine di lista: una via aperta in questo stesso giro (riga precedente) è già disponibile
+  while IFS=$'\t' read -r name ip ttl client auth via; do
+    [[ -n "$name" ]] || continue
+    [[ "$via" == - ]] && via=""
+    if [[ -n "$via" ]] && ! is_open "$via"; then
+      echo "$name: la master '$via' (via) è chiusa: prima 'rxm open $via'. Nessun tentativo." >&2; continue
+    fi
+    if [[ "$auth" == key || "$auth" == key:* ]]; then open_with_key "$name" "$ip" "$ttl" "$client" "$via" "$auth" || true
+    else open_with_password "$name" "$ip" "$ttl" "$vault" "$askpass" "$via" || true; fi
+  done <<<"$todo"
+  unset vault
+  rm -f "$askpass"
+}
+
+# --- chiavi -------------------------------------------------------------------------------------------------------
+
+key_gen() {
+  need_tty "rxm key gen"
+  [[ -n "${1:-}" ]] || die "uso: rxm key gen <cliente>"
+  local key; key=$(key_path "$1")
+  key_conf "$1" >/dev/null
+  [[ ! -e "$key" ]] || die "la chiave esiste già: $key (mai sovrascritta; per rifarla: revoke, poi spostala a mano)"
+  mkdir -p "$KEYDIR"; chmod 700 "$KEYDIR"
+  ssh-keygen -q -t ed25519 -N '' -C "$(key_user "$1")@$1 $(key_owner) rxm $(date +%Y-%m)" -f "$key"
+  chmod 600 "$key"; chmod 644 "$key.pub"
+  echo "creata: $key"; ssh-keygen -lf "$key.pub"
+}
+
+# riga di authorized_keys per la master: from + opzioni + chiave pubblica
+key_line() {   # client
+  local key from opts user; key=$(key_path "$1")
+  [[ -f "$key.pub" ]] || die "chiave pubblica assente: $key.pub ('rxm key gen $1')"
+  IFS=$'\t' read -r from opts user <<<"$(key_conf "$1")"
+  printf 'from="%s",%s %s\n' "$from" "$opts" "$(cat "$key.pub")"
+}
+
+key_blob() { awk '{print $2}' "$(key_path "$1").pub"; }
+
+key_deploy() {
+  need_tty "rxm key deploy"
+  [[ -n "${1:-}" ]] || die "uso: rxm key deploy <nome>"
+  local row name ip prof ttl client auth via line blob user
+  row=$(master_row "$1"); IFS=$'\t' read -r name ip prof ttl client auth via <<<"$row"
+  [[ "$via" == - ]] || die "$name: master con via ($via): le chiavi del cliente valgono solo per i bastion"
+  is_open "$name" || die "$name: master chiusa, aprila prima ('rxm open $name')"
+  line=$(key_line "$client"); blob=$(key_blob "$client"); user=$(key_user "$client")
+  echo "Riga da aggiungere in ~/.ssh/authorized_keys di $user su $name ($ip):"
+  echo "  $line"
+  read -r -p "Procedo? [s/N] " ans; [[ "$ans" == [sS] ]] || { echo "annullato"; return 0; }
+  local b64l b64k
+  b64l=$(printf '%s' "$line" | base64 -w0); b64k=$(printf '%s' "$blob" | base64 -w0)
+  on_master "$name" "$(cat <<EOF
+set -e; umask 077
+L=\$(echo $b64l | base64 -d); K=\$(echo $b64k | base64 -d); f=~/.ssh/authorized_keys
+mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch "\$f"; chmod 600 "\$f"
+p=\$(stat -c %a ~); case "\$p" in *[2367]?|*?[2367]) echo "ATTENZIONE: home \$p scrivibile da gruppo/altri: sshd (StrictModes) ignorerà la chiave";; esac
+if grep -qF -- "\$K" "\$f"; then
+  if grep -qxF -- "\$L" "\$f"; then echo "PRESENTE (nessuna modifica)"; else echo "DIVERSA: chiave già presente con altre opzioni, nessuna modifica (revoke, poi deploy)"; fi
+else
+  cp -p "\$f" "\$f.bak-\$(date +%Y%m%d%H%M%S)"
+  [ -s "\$f" ] && [ -n "\$(tail -c1 "\$f")" ] && echo >> "\$f"
+  printf '%s\n' "\$L" >> "\$f"; echo "AGGIUNTA"
+fi
+command -v restorecon >/dev/null 2>&1 && restorecon -R ~/.ssh 2>/dev/null || true
+EOF
+)"
+  # prova: connessione nuova con la sola chiave (niente master, niente agent, niente password)
+  local key; key=$(key_path "$client")
+  if ssh -l "$user" -o HostName="$ip" -i "$key" -o IdentitiesOnly=yes -o IdentityAgent=none \
+         -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode=yes \
+         -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+         "$name" true </dev/null 2>/dev/null; then
+    echo "$name: login con la chiave OK. In $MASTERS metti auth=key (sesta colonna) per non usare più il vault."
+  else
+    echo "$name: login con la chiave FALLITO: la master resta com'è; controlla 'rxm key status $name'" >&2; return 1
+  fi
+}
+
+key_revoke() {
+  need_tty "rxm key revoke"
+  [[ -n "${1:-}" ]] || die "uso: rxm key revoke <nome>"
+  local row name ip prof ttl client auth via blob
+  row=$(master_row "$1"); IFS=$'\t' read -r name ip prof ttl client auth via <<<"$row"
+  [[ "$via" == - ]] || die "$name: master con via ($via): le chiavi del cliente valgono solo per i bastion"
+  is_open "$name" || die "$name: master chiusa, aprila prima ('rxm open $name')"
+  blob=$(key_blob "$client")
+  read -r -p "Rimuovo la chiave $client da authorized_keys su $name? [s/N] " ans; [[ "$ans" == [sS] ]] || { echo "annullato"; return 0; }
+  [[ "$auth" == key ]] && echo "NB: $name ha auth=key: la prossima 'rxm open' fallirà finché non rimetti auth=password"
+  on_master "$name" "$(cat <<EOF
+set -e; umask 077
+K=\$(echo $(printf '%s' "$blob" | base64 -w0) | base64 -d); f=~/.ssh/authorized_keys
+[ -f "\$f" ] && grep -qF -- "\$K" "\$f" || { echo "ASSENTE (nessuna modifica)"; exit 0; }
+cp -p "\$f" "\$f.bak-\$(date +%Y%m%d%H%M%S)"
+grep -vF -- "\$K" "\$f" > "\$f.tmp" || true; cat "\$f.tmp" > "\$f"; rm -f "\$f.tmp"; echo "RIMOSSA"
+EOF
+)"
+}
+
+key_status() {
+  local rows; rows=$(select_masters "${1:-all}")
+  [[ -n "$rows" ]] || die "nessuna master per '${1:-all}'"
+  printf '%-18s %-6s %-8s %-52s %s\n' NOME CLIENTE AUTH "CHIAVE LOCALE" "SUL BASTION"
+  while IFS=$'\t' read -r name ip prof ttl client auth _; do
+    local key fp="assente" remote="-"
+    key="$KEYDIR/${client}_ed25519"
+    [[ "$client" =~ ^[a-z0-9_-]+$ && -f "$key.pub" ]] && fp=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
+    if [[ "$fp" != assente ]]; then
+      if is_open "$name"; then
+        local b64k b64l
+        b64k=$(key_blob "$client" | tr -d '\n' | base64 -w0)
+        b64l=$( (key_line "$client" 2>/dev/null || true) | tr -d '\n' | base64 -w0)
+        remote=$(on_master "$name" "K=\$(echo $b64k | base64 -d); L=\$(echo $b64l | base64 -d); f=~/.ssh/authorized_keys
+          if [ -f \"\$f\" ] && grep -qF -- \"\$K\" \"\$f\"; then grep -qxF -- \"\$L\" \"\$f\" && echo presente || echo 'presente, opzioni diverse da keys.tsv'; else echo assente; fi" 2>/dev/null || echo "errore")
+      else
+        remote="master chiusa"
+      fi
+    fi
+    printf '%-18s %-6s %-8s %-52s %s\n' "$name" "$client" "${auth:-password}" "$fp" "$remote"
+  done <<<"$rows"
+}
+
+cmd_key() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    gen)    key_gen "$@" ;;
+    deploy) key_deploy "$@" ;;
+    revoke) key_revoke "$@" ;;
+    status) key_status "$@" ;;
+    *) die "uso: rxm key gen <cliente> | deploy <nome> | revoke <nome> | status [nome|cliente|all]" ;;
+  esac
+}
+
+cmd_gen_ssh() {
+  need_tty "rxm gen-ssh"
+  local out tmp; tmp=$(mktemp)
+  {
+    echo "# Generato da rxm gen-ssh il $(date -Is) da $MASTERS: non modificare a mano."
+    while IFS=$'\t' read -r name ip prof ttl client auth via _; do
+      valid_row "$name" "$ip" "$prof" "$ttl" "$client" "${auth:-password}" "${via:-}" || { echo "rxm: riga non valida per $name, salto" >&2; continue; }
+      via_ok "$name" "${via:-}" || continue
+      echo
+      echo "# $client${via:+ (via $via)}"
+      echo "Host $name $ip"
+      echo "    HostName $ip"
+      echo "    ControlMaster auto"
+      echo "    ControlPath ~/.rx/cm/$name"
+      echo "    ControlPersist $ttl"
+      if [[ "${auth:-}" == key:* ]]; then echo "    User ${auth##*:}"; fi
+      # ssh espande ~ in ControlPath: il salto riusa solo la master di via, mai una connessione nuova
+      if [[ -n "${via:-}" ]]; then echo "    ProxyCommand $(jump_cmd "$via" '~/.rx/cm')"; fi
+      # legacy-dh: apparati vecchi (es. Brocade FastIron) con solo kex SHA-1; implica anche ssh-rsa
+      if [[ "$prof" == legacy-dh ]]; then echo "    KexAlgorithms +diffie-hellman-group14-sha1"; fi
+      if [[ "$prof" == legacy-rsa || "$prof" == legacy-dh ]]; then
+        echo "    HostKeyAlgorithms +ssh-rsa"
+        echo "    PubkeyAcceptedAlgorithms +ssh-rsa"
+      fi
+    done < <(select_masters all)
+  } > "$tmp"
+  out="$SSHCONF"
+  if [[ -f "$out" ]] && ! diff -u "$out" "$tmp"; then :; elif [[ -f "$out" ]]; then echo "nessuna modifica"; rm -f "$tmp"; return 0; fi
+  [[ -f "$out" ]] || cat "$tmp"
+  read -r -p "Scrivo $out? [s/N] " ans
+  [[ "$ans" == [sS] ]] && { mv "$tmp" "$out"; chmod 600 "$out"; echo "scritto $out"; } || { rm -f "$tmp"; echo "annullato"; }
+  grep -q '^Include ~/.ssh/rx_masters.conf' "$HOME/.ssh/config" 2>/dev/null ||
+    echo "ATTENZIONE: aggiungi in CIMA a ~/.ssh/config (prima di ogni Host): Include ~/.ssh/rx_masters.conf"
+}
+
+cmd_vault() {
+  need_tty "rxm vault"
+  local tmp
+  tmp=$(mktemp /dev/shm/rxvault.XXXXXX)
+  trap 'shred -u "$tmp" 2>/dev/null || rm -f "$tmp"' EXIT
+  case "${1:-}" in
+    init)
+      [[ ! -f "$VAULT" ]] || die "il vault esiste già: usa 'rxm vault edit'"
+      printf '# nome<TAB>utente<TAB>password   (nome = colonna 1 di %s)\n' "$MASTERS" > "$tmp"
+      while IFS=$'\t' read -r name _; do printf '%s\t\t\n' "$name" >> "$tmp"; done < <(select_masters all) ;;
+    edit) decrypt_vault > "$tmp" || die "decifratura del vault fallita" ;;
+    *) die "uso: rxm vault init|edit" ;;
+  esac
+  "${EDITOR:-nano}" "$tmp"
+  echo "Cifratura (GPG simmetrico AES256): inserisci la passphrase del vault."
+  GPG_TTY=$(tty) gpg --quiet --yes --no-symkey-cache --symmetric --cipher-algo AES256 -o "$VAULT.new" "$tmp" &&
+    mv "$VAULT.new" "$VAULT" && chmod 600 "$VAULT" && echo "vault salvato: $VAULT"
+}
+
+case "${1:-}" in
+  status)  shift; cmd_status "$@" ;;
+  open)    shift; cmd_open "$@" ;;
+  close)   shift; cmd_close "$@" ;;
+  key)     shift; cmd_key "$@" ;;
+  proxy)   shift; cmd_proxy "$@" ;;
+  hostkeys) shift; cmd_hostkeys "$@" ;;
+  gen-ssh) shift; cmd_gen_ssh ;;
+  vault)   shift; cmd_vault "$@" ;;
+  *) usage ;;
+esac

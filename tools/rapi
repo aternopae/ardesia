@@ -1,0 +1,1047 @@
+#!/usr/bin/env python3
+"""rapi: API REST dei clienti con il token tenuto in un processo locale (come rxm per ssh).
+
+  rapi open   <nome>                         solo l'operatore, da un terminale dedicato: decifra la voce
+                                             api-<nome> del vault e resta in primo piano fino al TTL
+  rapi close  <nome>                         chiude la sessione
+  rapi status [<nome>]                       sessioni aperte, TTL residuo, richieste (nessun segreto)
+  rapi policy <nome> check <METODO> <path> [--body @file|-]
+                                             prova a secco: classe, regola trovata o motivo del rifiuto
+  rapi read   <nome> <METODO> <path> [--query k=v ...] [--body @file|-] [--out file]
+  rapi send   <nome> <METODO> <path> --body @file|- [--note "..."]
+                                             scrittura: attende l'approvazione sulla console di 'rapi open'
+
+API:     ~/.rx/apis.tsv   nome cliente base_url auth ttl voce_vault rete opzioni   (TAB, # = commento)
+         auth: bearer | basic (token = base64 di utente:password) | header:<Nome>   rete: direct
+         opzioni: - | ca=<file>,pin=<sha256 esadecimale del certificato del server>,connect=<s>,read=<s>,
+                  approve=<s> (attesa massima dell'approvazione, 300 s),popup
+         popup: oltre alla console, popup Sì/No di Windows (solo WSL con powershell.exe); vale la prima risposta
+Policy:  <repo>/clients/<cliente>/integrations/<nome senza 'cliente-'>.policy.toml (default deny)
+Vault:   ~/.rx/vault.gpg (lo stesso di rxm), riga: voce<TAB>utente<TAB>token
+Socket:  ~/.rx/api/<nome>.sock   Log: ~/.rx/api.log   Scritture approvate: ~/.rx/api-writes/
+Uscita:  0 HTTP 2xx, 1 HTTP >= 300, 2 uso, 3 policy, 4 sessione chiusa, 5 scrittura rifiutata, 6 rete/TLS
+Il segreto non passa mai da argv, ambiente, disco, log o socket. Specifica: tools/rapi-spec.md.
+"""
+import argparse
+import ctypes
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import queue
+import re
+import select
+import signal
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import termios
+import tomllib
+import unicodedata
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlencode, urlsplit
+
+RXDIR = Path(os.environ.get("RAPI_DIR") or Path.home() / ".rx")
+REPO = Path(os.environ.get("RAPI_REPO") or Path(__file__).resolve().parent.parent)
+APIS = RXDIR / "apis.tsv"
+SOCKDIR = RXDIR / "api"
+LOGFILE = RXDIR / "api.log"
+WRITES = RXDIR / "api-writes"
+VAULT = Path(os.environ.get("RX_VAULT") or RXDIR / "vault.gpg")
+
+MAX_BODY = 1 << 20          # body inviato
+MAX_RESP = 2 << 20          # risposta restituita senza --out
+MAX_RESP_OUT = 64 << 20     # risposta con --out
+MAX_MSG = 4 << 20           # richiesta sul socket
+MAX_VAULT = 1 << 20
+MAX_NOTE = 2000
+APPROVE_MAX = 540           # sotto il timeout del client (600 s)
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+HEADER_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
+KEEP_HEADERS = {"content-type", "content-length", "location", "retry-after", "x-arequestid"}
+REDACTED = b"[REDACTED]"
+POWERSHELL = "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"
+POPUP_TEXT = 1800           # caratteri del body mostrati nel popup (il resto in console)
+POPUP_YES, POPUP_NO = 10, 11
+# Script fisso, passato con -Command (niente .ps1: la GPO RemoteSigned non si applica; niente -EncodedCommand).
+# Il testo arriva da stdin. Pulsante predefinito No: un Invio involontario non approva.
+POPUP_PS = ("$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.Encoding]::UTF8; "
+            "$t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Windows.Forms; "
+            "$f=New-Object System.Windows.Forms.Form; $f.TopMost=$true; "
+            "$r=[System.Windows.Forms.MessageBox]::Show($f,$t,'rapi: approvare la scrittura?',"
+            "[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question,"
+            "[System.Windows.Forms.MessageBoxDefaultButton]::Button2); "
+            f"if($r -eq [System.Windows.Forms.DialogResult]::Yes){{exit {POPUP_YES}}}else{{exit {POPUP_NO}}}")
+
+
+class Exit(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+# ---------------------------------------------------------------- configurazione
+
+def parse_ttl(s):
+    m = re.fullmatch(r"(\d+)([smh]?)", s)
+    if not m or int(m.group(1)) == 0:
+        raise Exit(2, f"ttl non valido: {s!r} (es. 8h, 30m, 90s)")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+class Api:
+    def __init__(self, f):
+        self.name, self.client, base, auth, ttl, self.vault_entry, network = f[:7]
+        opts = f[7] if len(f) > 7 else "-"
+        if not NAME_RE.fullmatch(self.client) or not self.name.startswith(self.client + "-"):
+            raise Exit(2, f"{self.name}: il nome deve essere <cliente>-<api> (cliente {self.client!r})")
+        u = urlsplit(base)
+        if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment:
+            raise Exit(2, f"{self.name}: base_url deve essere https://host[:porta][/prefisso], senza credenziali né query")
+        self.host, self.port, self.prefix = u.hostname, u.port or 443, u.path.rstrip("/")
+        self.base = f"https://{u.netloc}{self.prefix}"
+        if auth == "bearer":
+            self.auth_header, self.auth_prefix = "Authorization", b"Bearer "
+        elif auth == "basic":
+            self.auth_header, self.auth_prefix = "Authorization", b"Basic "
+        elif auth.startswith("header:") and HEADER_RE.fullmatch(auth[7:]):
+            self.auth_header, self.auth_prefix = auth[7:], b""
+        else:
+            raise Exit(2, f"{self.name}: auth {auth!r} non supportato (bearer | basic | header:<Nome>)")
+        self.ttl = parse_ttl(ttl)
+        if network != "direct":
+            raise Exit(2, f"{self.name}: rete {network!r} non supportata (solo direct; via bastion = fase 5)")
+        self.ca, self.pin, self.connect_to, self.read_to, self.approve_to = None, None, 10, 60, 300
+        self.popup = False
+        for kv in ([] if opts in ("", "-") else opts.split(",")):
+            k, _, v = kv.partition("=")
+            if k == "ca" and v:
+                self.ca = str(Path(v).expanduser())
+            elif k == "pin" and re.fullmatch(r"[0-9a-fA-F:]+", v) and len(v.replace(":", "")) == 64:
+                self.pin = bytes.fromhex(v.replace(":", ""))
+            elif k == "popup" and v in ("", "1"):
+                self.popup = True
+            elif k in ("connect", "read", "approve") and v.isdigit() and int(v) > 0:
+                if k == "approve" and int(v) > APPROVE_MAX:
+                    raise Exit(2, f"{self.name}: approve oltre {APPROVE_MAX} s")
+                setattr(self, k + "_to", int(v))
+            else:
+                raise Exit(2, f"{self.name}: opzione non valida {kv!r}")
+        if self.ca and self.pin:
+            raise Exit(2, f"{self.name}: ca e pin sono alternativi")
+        self.policy_path = REPO / "clients" / self.client / "integrations" / f"{self.name[len(self.client) + 1:]}.policy.toml"
+
+
+def load_api(name):
+    if not NAME_RE.fullmatch(name):
+        raise Exit(2, f"nome API non valido: {name!r}")
+    if not APIS.is_file():
+        raise Exit(2, f"{APIS} assente")
+    for line in APIS.read_text().splitlines():
+        f = line.split("\t")
+        if not line.strip() or line.startswith("#") or f[0] != name:
+            continue
+        if len(f) < 7:
+            raise Exit(2, f"{name}: riga di {APIS} con meno di 7 colonne")
+        return Api(f)
+    raise Exit(2, f"{name}: non presente in {APIS}")
+
+
+# ---------------------------------------------------------------- policy
+
+SEG_PARAM = re.compile(r"\{([a-z_][a-z0-9_]*):([^/]+)\}")
+RULE_KEYS = {"class", "method", "path", "body_allowed_keys", "body_required_keys", "body_match", "note"}
+DENY_KEYS = {"path", "method", "note"}
+
+
+def compile_pattern(p, where):
+    segs = p.split("/")[1:] if isinstance(p, str) and p.startswith("/") else []
+    if not segs or "" in segs:
+        raise Exit(2, f"{where}: path {p!r} non valido")
+    out = []
+    for i, s in enumerate(segs):
+        m = SEG_PARAM.fullmatch(s)
+        if s == "**":
+            if i != len(segs) - 1:
+                raise Exit(2, f"{where}: '**' ammesso solo come ultimo segmento")
+            out.append(("**", None))
+        elif s == "*":
+            out.append(("*", None))
+        elif m:
+            try:
+                out.append(("re", re.compile(m.group(2))))
+            except re.error as e:
+                raise Exit(2, f"{where}: regex non valida in {s!r}: {e}")
+        elif any(c in s for c in "*{}"):
+            raise Exit(2, f"{where}: segmento {s!r} non valido")
+        else:
+            out.append(("lit", s))
+    return out
+
+
+def match(pat, segs):
+    for i, (kind, v) in enumerate(pat):
+        if kind == "**":
+            return True                     # zero o più segmenti
+        if i >= len(segs):
+            return False
+        if (kind == "lit" and segs[i] != v) or (kind == "re" and not v.fullmatch(segs[i])):
+            return False
+    return len(segs) == len(pat)
+
+
+def methods_of(v, where, required):
+    if v is None and not required:
+        return set()
+    vals = [v] if isinstance(v, str) else v
+    if not isinstance(vals, list) or not vals or any(not isinstance(x, str) or x.upper() not in METHODS for x in vals):
+        raise Exit(2, f"{where}: method non valido {v!r}")
+    return {x.upper() for x in vals}
+
+
+def str_list(v, where, key):
+    if v is None:
+        return None
+    if not isinstance(v, list) or any(not isinstance(x, str) for x in v):
+        raise Exit(2, f"{where}: {key} deve essere una lista di stringhe")
+    return set(v)
+
+
+class Rule:
+    def __init__(self, i, d):
+        where = f"rule #{i}"
+        if not isinstance(d, dict) or set(d) - RULE_KEYS:
+            raise Exit(2, f"{where}: chiavi non ammesse {sorted(set(d) - RULE_KEYS) if isinstance(d, dict) else d}")
+        if d.get("class") not in ("read", "write"):
+            raise Exit(2, f"{where}: class deve essere read o write")
+        self.cls = d["class"]
+        self.methods = methods_of(d.get("method"), where, True)
+        self.path = d.get("path")
+        self.pat = compile_pattern(self.path, where)
+        self.allowed = str_list(d.get("body_allowed_keys"), where, "body_allowed_keys")
+        self.required = str_list(d.get("body_required_keys"), where, "body_required_keys") or set()
+        bm = d.get("body_match") or {}
+        if not isinstance(bm, dict):
+            raise Exit(2, f"{where}: body_match deve essere una tabella")
+        self.match = {}
+        for k, vals in bm.items():
+            if not isinstance(vals, list) or not vals or any(isinstance(x, bool) or not isinstance(x, (str, int)) for x in vals):
+                raise Exit(2, f"{where}: body_match.{k} deve essere una lista di stringhe o interi")
+            self.match[k] = {str(x) for x in vals}
+        if (self.required or self.match) and self.allowed is None:
+            raise Exit(2, f"{where}: body_required_keys/body_match richiedono body_allowed_keys")
+        if self.allowed is not None and not (self.required | {k.split(".")[0] for k in self.match}) <= self.allowed:
+            raise Exit(2, f"{where}: chiavi richieste non comprese in body_allowed_keys")
+        self.label = f"{where} {self.cls} {'|'.join(sorted(self.methods))} {self.path}"
+
+    def body_problem(self, body):
+        """None se il body va bene per la regola, altrimenti il motivo."""
+        if body is None:
+            return "body assente" if self.required or self.match else None
+        if self.allowed is None:
+            return "la regola non ammette un body"
+        if not isinstance(body, dict):
+            return "il body deve essere un oggetto JSON"
+        if extra := set(body) - self.allowed:
+            return f"chiavi del body non ammesse: {sorted(extra)}"
+        if missing := self.required - set(body):
+            return f"chiavi del body mancanti: {sorted(missing)}"
+        for dotted, vals in self.match.items():
+            v = body
+            for part in dotted.split("."):
+                if not isinstance(v, dict) or part not in v:
+                    return f"{dotted} assente"
+                v = v[part]
+            if isinstance(v, bool) or not isinstance(v, (str, int)) or str(v) not in vals:
+                return f"{dotted}={v!r} non ammesso"
+        return None
+
+
+class Deny:
+    def __init__(self, i, d):
+        where = f"deny #{i}"
+        if not isinstance(d, dict) or set(d) - DENY_KEYS:
+            raise Exit(2, f"{where}: chiavi non ammesse")
+        self.path = d.get("path")
+        self.pat = compile_pattern(self.path, where)
+        self.methods = methods_of(d.get("method"), where, False)
+
+
+class Policy:
+    def __init__(self, path, api_name):
+        try:
+            data = tomllib.loads(Path(path).read_text())
+        except FileNotFoundError:
+            raise Exit(2, f"policy assente: {path}")
+        except tomllib.TOMLDecodeError as e:
+            raise Exit(2, f"policy non valida ({path}): {e}")
+        if set(data) - {"meta", "rule", "deny"}:
+            raise Exit(2, f"policy non valida: sezioni non ammesse {sorted(set(data) - {'meta', 'rule', 'deny'})}")
+        meta = data.get("meta") or {}
+        if meta.get("api") != api_name or meta.get("version") != 1:
+            raise Exit(2, f"policy non valida: [meta] deve avere api = {api_name!r} e version = 1")
+        rules, denies = data.get("rule", []), data.get("deny", [])
+        if not isinstance(rules, list) or not isinstance(denies, list):
+            raise Exit(2, "policy non valida: usa [[rule]] e [[deny]]")
+        self.rules = [Rule(i, d) for i, d in enumerate(rules, 1)]
+        self.denies = [Deny(i, d) for i, d in enumerate(denies, 1)]
+
+    def classify(self, method, segs, body):
+        """Regola che ammette la richiesta (le deny vincono, poi la prima regola che corrisponde)."""
+        for d in self.denies:
+            if (not d.methods or method in d.methods) and match(d.pat, segs):
+                raise Exit(3, f"vietato da [[deny]] {d.path}")
+        why = []
+        for r in self.rules:
+            if method in r.methods and match(r.pat, segs):
+                p = r.body_problem(body)
+                if p is None:
+                    return r
+                why.append(f"{r.label}: {p}")
+        raise Exit(3, "nessuna regola ammette la richiesta (default deny)" + ("; " + "; ".join(why) if why else ""))
+
+
+def canonicalize(raw, extra_query=()):
+    """Path relativo -> (segmenti decodificati, coppie di query). Rifiuta tutto ciò che è ambiguo."""
+    if not isinstance(raw, str) or not raw:
+        raise Exit(2, "path mancante")
+    if CTRL_RE.search(raw):
+        raise Exit(3, "caratteri di controllo nel path")
+    if "#" in raw:
+        raise Exit(3, "frammento (#) nel path")
+    path, _, qs = raw.partition("?")
+    low = path.lower()
+    if re.match(r"[a-z][a-z0-9+.-]*:", low) or "http:" in low or "https:" in low:
+        raise Exit(3, "schema nel path: passa solo il path relativo alla base URL")
+    if path.startswith("//") or "@" in path:
+        raise Exit(3, "host o credenziali nel path ('//' iniziale o '@')")
+    if not path.startswith("/"):
+        raise Exit(3, "il path deve iniziare con '/'")
+    try:
+        dec = unquote_to_bytes(path).decode("utf-8")        # una sola decodifica
+    except UnicodeDecodeError:
+        raise Exit(3, "path non UTF-8 dopo la decodifica")
+    for bad in ("%", "\\", ";", "//", "@"):
+        if bad in dec:
+            raise Exit(3, f"{bad!r} nel path dopo la decodifica")
+    if CTRL_RE.search(dec):
+        raise Exit(3, "caratteri di controllo nel path dopo la decodifica")
+    segs = dec.split("/")[1:]
+    if any(s in ("", ".") or ".." in s for s in segs):
+        raise Exit(3, "segmenti vuoti, '.' o '..' nel path")
+    pairs = parse_qsl(qs, keep_blank_values=True) if qs else []
+    for kv in extra_query:
+        k, sep, v = kv.partition("=")
+        if not sep or not k:
+            raise Exit(2, f"--query vuole k=v: {kv!r}")
+        pairs.append((k, v))
+    if any(CTRL_RE.search(k) or CTRL_RE.search(v) for k, v in pairs):
+        raise Exit(3, "caratteri di controllo nella query")
+    return segs, pairs
+
+
+def no_dup_keys(pairs):
+    # Chiavi duplicate: policy e server potrebbero leggere valori diversi.
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise Exit(2, f"chiavi duplicate nel body: {sorted({k for k in keys if keys.count(k) > 1})}")
+    return dict(pairs)
+
+
+def parse_body(text):
+    if text is None:
+        return None
+    if len(text.encode()) > MAX_BODY:
+        raise Exit(2, "body oltre 1 MiB")
+    try:
+        return json.loads(text, object_pairs_hook=no_dup_keys)
+    except json.JSONDecodeError as e:
+        raise Exit(2, f"il body non è JSON valido: {e}")
+
+
+def visible(s):
+    """Testo per la console: caratteri di controllo, di formato (bidi) e separatori resi come \\uXXXX."""
+    return "".join(c if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+                   else f"\\u{ord(c):04x}" for c in s)
+
+
+# ---------------------------------------------------------------- processo di sessione (rapi open)
+
+def libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def make_undumpable():
+    """Niente ptrace né /proc/<pid>/mem|environ per gli altri processi dello stesso utente."""
+    c = libc()
+    if c.prctl(4, 0, 0, 0, 0) != 0 or c.prctl(3, 0, 0, 0, 0) != 0:   # PR_SET_DUMPABLE, PR_GET_DUMPABLE
+        raise Exit(2, "prctl(PR_SET_DUMPABLE, 0) fallita: non apro la sessione")
+
+
+def lock_memory():
+    # Solo MCL_CURRENT, dopo aver caricato il segreto: con MCL_FUTURE e RLIMIT_MEMLOCK basso falliscono
+    # le allocazioni successive (thread, risposte grandi).
+    if libc().mlockall(1) != 0:
+        return f"mlockall non riuscita (errno {ctypes.get_errno()}, RLIMIT_MEMLOCK?): proseguo"
+    return None
+
+
+def zero(buf):
+    buf[:] = bytes(len(buf))
+
+
+def secret_from_vault(entry):
+    if not VAULT.is_file():
+        raise Exit(2, f"vault assente: {VAULT}")
+    env = dict(os.environ, GPG_TTY=os.ttyname(0))
+    p = subprocess.Popen(["gpg", "--quiet", "--no-symkey-cache", "--decrypt", str(VAULT)],
+                         stdout=subprocess.PIPE, env=env)
+    buf = bytearray(MAX_VAULT)
+    view, n = memoryview(buf), 0
+    try:
+        while n < len(buf) and (k := p.stdout.readinto(view[n:])):
+            n += k
+        too_big = n >= len(buf)
+        p.stdout.close()
+        if p.wait() != 0:
+            raise Exit(2, "decifratura del vault fallita")
+        if too_big:
+            raise Exit(2, "vault oltre 1 MiB")
+        key, start = entry.encode(), 0
+        while start < n:
+            end = buf.find(b"\n", start, n)
+            end = n if end < 0 else end
+            t1 = buf.find(b"\t", start, end)
+            if t1 > 0 and buf[start:t1] == key:
+                t2 = buf.find(b"\t", t1 + 1, end)
+                if t2 < 0:
+                    raise Exit(2, f"voce {entry}: manca la colonna del token (voce<TAB>utente<TAB>token)")
+                t3 = buf.find(b"\t", t2 + 1, end)
+                e = end if t3 < 0 else t3
+                if e > t2 + 1 and buf[e - 1] == 13:
+                    e -= 1
+                return bytearray(buf[t2 + 1:e])
+            start = end + 1
+        raise Exit(2, f"voce {entry} assente nel vault")
+    finally:
+        view.release()
+        zero(buf)
+
+
+def secret_from_fd(fd):
+    """Solo per i test: il segreto arriva da un descrittore ereditato."""
+    buf = bytearray()
+    while chunk := os.read(fd, 4096):
+        buf += chunk
+    os.close(fd)
+    while buf[-1:] in (b"\n", b"\r"):
+        del buf[-1:]
+    return buf
+
+
+class Pending:
+    """Una scrittura in attesa: la decide solo la console (thread principale), mai il socket."""
+    def __init__(self, n, info, expires):
+        self.id, self.info, self.expires = n, info, expires
+        self.done = threading.Event()
+        self.result = None                  # True = approvata, altrimenti Exit
+        self.abandoned = False              # il thread del client ha smesso di aspettare
+
+
+class Session:
+    def __init__(self, api, policy, secret, tty=None):
+        self.api, self.policy, self.secret, self.tty = api, policy, secret, tty
+        self.opened = time.time()
+        self.deadline = self.opened + api.ttl
+        self.requests = 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.queue = queue.Queue()
+        self.seq = 0
+        self.waiting = 0
+
+    # -- uscita verso Claude
+    def scrub_bytes(self, data, where):
+        if self.secret and self.secret in data:
+            self.log_line(["ANOMALIA", "segreto nella risposta", where])
+            self.say(f"ATTENZIONE: il segreto compariva nella risposta ({where}): sostituito con [REDACTED]")
+            return data.replace(self.secret, REDACTED)
+        return data
+
+    def scrub_text(self, s, where):
+        return self.scrub_bytes(s.encode("utf-8", "surrogateescape"), where).decode("utf-8", "replace")
+
+    # -- terminale e log dell'operatore
+    def say(self, msg):
+        try:
+            print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+        except OSError:
+            pass                                           # terminale chiuso (SIGHUP in arrivo)
+
+    def log_line(self, fields):
+        line = "\t".join([time.strftime("%Y-%m-%dT%H:%M:%S%z"), self.api.name] + [str(f) for f in fields]) + "\n"
+        fd = os.open(LOGFILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+
+    # -- protocollo
+    def dispatch(self, req):
+        if not isinstance(req, dict):
+            raise Exit(2, "richiesta non valida")
+        if time.time() >= self.deadline:
+            self.stop.set()
+            raise Exit(4, f"sessione {self.api.name} scaduta: chiedi all'operatore 'rapi open {self.api.name}'")
+        op = req.get("op")
+        if op == "status":
+            return {"ok": True, "status": {"api": self.api.name, "base_url": self.api.base,
+                                           "ttl_left": int(self.deadline - time.time()),
+                                           "requests": self.requests, "pending": self.waiting}}
+        if op == "close":
+            self.say("chiusura richiesta via 'rapi close'")
+            self.stop.set()
+            return {"ok": True}
+        if op == "call":
+            return self.call(req)
+        raise Exit(2, f"operazione sconosciuta: {op!r}")
+
+    def call(self, req):
+        cls, method = req.get("class"), str(req.get("method", "")).upper()
+        if cls not in ("read", "write") or method not in METHODS:
+            raise Exit(2, "classe o metodo non validi")
+        body_text, note = req.get("body"), req.get("note")
+        if body_text is not None and not isinstance(body_text, str):
+            raise Exit(2, "body non valido")
+        if note is not None and (not isinstance(note, str) or len(note) > MAX_NOTE):
+            raise Exit(2, f"note non valida (stringa, al massimo {MAX_NOTE} caratteri)")
+        t0 = time.time()
+        canon, rule, digest, aid, rec = "-", "-", "-", "-", None
+        try:
+            segs, pairs = canonicalize(req.get("path"), req.get("query") or [])
+            canon = "/" + "/".join(segs)
+            body = parse_body(body_text)
+            r = self.policy.classify(method, segs, body)
+            rule = r.label
+            if r.cls != cls:
+                raise Exit(3, f"{r.label}: la regola è di classe {r.cls}, usa 'rapi {'read' if r.cls == 'read' else 'send'}'")
+            url = self.api.prefix + "/" + "/".join(quote(s, safe="-._~!$'()*+,=:") for s in segs)
+            if pairs:
+                url += "?" + urlencode(pairs, quote_via=quote)
+            if cls == "write":
+                # Si invia esattamente il JSON mostrato in console, non il testo ricevuto.
+                data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode() if body is not None else None
+            else:
+                data = body_text.encode() if body_text is not None else None
+            digest = hashlib.sha256(data).hexdigest() if data is not None else "-"
+            if cls == "write":
+                aid = self.approve({"method": method, "url": url, "canon": canon, "rule": rule, "note": note,
+                                    "body": body, "sha256": digest, "bytes": len(data or b"")})
+                rec = self.record_write(aid, method, url, rule, note, body, digest)
+            env = self.http(method, url, data, bool(req.get("full")))
+        except Exit as e:
+            self.log_line([cls, method, canon, rule, f"rifiuto:{e.code}", aid, digest, int((time.time() - t0) * 1000)])
+            self.say(f"{cls} {method} {canon} -> rifiutata ({e.code}): {e.msg}")
+            if rec:
+                self.record_write(aid, method, url, rule, note, body, digest, f"errore:{e.code}", rec)
+            raise
+        with self.lock:
+            self.requests += 1
+        ms = int((time.time() - t0) * 1000)
+        self.log_line([cls, method, canon, rule, env["status"], aid, digest, ms])
+        self.say(f"{cls} {method} {canon} -> {env['status']} ({ms} ms)" + (f" [#{aid}]" if rec else ""))
+        if rec:
+            self.record_write(aid, method, url, rule, note, body, digest, env["status"], rec)
+        return {"ok": True, "envelope": env}
+
+    # -- scritture: approvazione sulla console
+    def approve(self, info):
+        """Mette la scrittura in coda per la console e attende la decisione. Ritorna l'id o solleva Exit(5)."""
+        if self.tty is None:
+            raise Exit(5, "console di approvazione non disponibile (sessione senza terminale): scrittura non eseguita")
+        with self.lock:
+            self.seq += 1
+            self.waiting += 1
+            p = Pending(self.seq, info, time.time() + self.api.approve_to)
+        self.queue.put(p)
+        try:
+            p.done.wait(self.api.approve_to + 5)
+            with self.lock:
+                if p.result is None:
+                    p.abandoned = True
+                    p.result = Exit(5, f"scrittura #{p.id}: approvazione scaduta")
+                self.waiting -= 1
+        except BaseException:
+            with self.lock:
+                p.abandoned = True
+                self.waiting -= 1
+            raise
+        if p.result is not True:
+            raise p.result
+        return str(p.id)
+
+    def decide(self, p, result):
+        with self.lock:
+            if p.abandoned or p.result is not None:
+                return False
+            p.result = result
+        p.done.set()
+        return True
+
+    def tty_write(self, text):
+        try:
+            os.write(self.tty, text.encode("utf-8", "replace"))
+        except OSError:
+            pass
+
+    def popup_open(self, p):
+        """Popup Sì/No di Windows per la scrittura p (opzione popup, solo WSL). None se non disponibile."""
+        if not self.api.popup or not os.access(POWERSHELL, os.X_OK):
+            return None
+        i = p.info
+        body = json.dumps(i["body"], ensure_ascii=False, indent=2) if i["body"] is not None else "(nessuno)"
+        if len(body) > POPUP_TEXT:
+            body = body[:POPUP_TEXT] + "\n[...] (completo sulla console di rapi)"
+        text = "\n".join([f"Scrittura #{p.id} su {self.api.name}", "", f"{i['method']} {i['canon']}",
+                          f"regola: {i['rule']}"]
+                         + ([f"nota (testo di Claude): {i['note']}"] if i["note"] else []) + ["", body])
+        try:
+            proc = subprocess.Popen([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", POPUP_PS],
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    cwd="/")
+            proc.stdin.write(visible(text).encode("utf-8", "replace"))
+            proc.stdin.close()
+            return proc
+        except OSError as e:
+            self.say(f"popup non disponibile ({e}): solo console")
+            return None
+
+    def popup_answer(self, proc):
+        """'a' / 'r' dal popup se ha risposto, '?' se si è chiuso senza scelta, None se è ancora aperto."""
+        if proc is None or proc.poll() is None:
+            return None
+        return {POPUP_YES: "a", POPUP_NO: "r"}.get(proc.returncode, "?")
+
+    def tty_answer(self, prompt, expires, popup=None):
+        """Una risposta dal terminale (o dal popup); None se scade, '' se il terminale è chiuso o si chiude la sessione."""
+        termios.tcflush(self.tty, termios.TCIFLUSH)      # niente risposte digitate prima della domanda
+        self.tty_write(prompt)
+        line = b""
+        while not self.stop.is_set():
+            left = expires - time.time()
+            if left <= 0:
+                return None
+            ans = self.popup_answer(popup)
+            if ans in ("a", "r"):
+                self.tty_write(f"{ans} (dal popup)\n")
+                return ans
+            if ans == "?":
+                self.tty_write("\npopup chiuso senza scelta: rispondi qui\n" + prompt)
+                popup = None
+            r, _, _ = select.select([self.tty], [], [], min(0.5, left))
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.tty, 1024)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                return ""
+            line += chunk
+            if b"\n" in line:
+                return line.split(b"\n")[0].decode("utf-8", "replace").strip().lower()
+        return ""
+
+    def show(self, p, details=False):
+        i, api = p.info, self.api
+        port = "" if api.port == 443 else f":{api.port}"
+        out = [f"\n==== scrittura #{p.id} ({api.name}) ====",
+               f"{i['method']} https://{api.host}{port}{visible(i['url'])}",
+               f"path canonico: {visible(i['canon'])}", f"regola:        {i['rule']}"]
+        if i["note"]:
+            out.append("nota (testo di Claude, non un fatto):\n    " + visible(i["note"]).replace("\n", "\n    "))
+        out.append("body:")
+        out.append(visible(json.dumps(i["body"], ensure_ascii=False, indent=2)) if i["body"] is not None else "(nessuno)")
+        if details:
+            out.append(f"-- dettagli: {i['bytes']} byte inviati, sha256 {i['sha256']}")
+            for k, v in (i["body"] or {}).items() if isinstance(i["body"], dict) else ():
+                if isinstance(v, str):
+                    out.append(f"-- testo del campo {visible(k)}:\n" + visible(v))
+        self.tty_write("\n".join(out) + "\n")
+
+    def console_loop(self):
+        """Thread principale di 'rapi open': una scrittura alla volta, fino al TTL o alla chiusura."""
+        while not self.stop.is_set():
+            left = self.deadline - time.time()
+            if left <= 0:
+                self.say("TTL scaduto")
+                break
+            try:
+                p = self.queue.get(timeout=min(1.0, left))
+            except queue.Empty:
+                continue
+            if p.abandoned:
+                continue
+            if time.time() >= p.expires:
+                self.decide(p, Exit(5, f"scrittura #{p.id}: approvazione scaduta"))
+                continue
+            self.show(p)
+            popup = self.popup_open(p)
+            if popup is not None:
+                self.tty_write("(popup Sì/No aperto su Windows: vale la prima risposta, popup o qui)\n")
+            while True:
+                left = int(p.expires - time.time())
+                if self.popup_answer(popup) == "?":
+                    popup = None                            # già segnalato da tty_answer
+                ans = self.tty_answer(f"[a]pprova / [r]ifiuta / [d]ettagli (scade tra {left} s): ", p.expires, popup)
+                if ans in ("a", "approva"):
+                    ok = self.decide(p, True)
+                    self.tty_write(f"scrittura #{p.id}: approvata\n" if ok else f"scrittura #{p.id}: il client non aspetta più, non eseguita\n")
+                elif ans in ("r", "rifiuta"):
+                    self.decide(p, Exit(5, f"scrittura #{p.id}: rifiutata dall'operatore"))
+                    self.tty_write(f"scrittura #{p.id}: rifiutata\n")
+                elif ans in ("d", "dettagli"):
+                    self.show(p, details=True)
+                    continue
+                elif ans is None:
+                    self.decide(p, Exit(5, f"scrittura #{p.id}: approvazione scaduta"))
+                    self.tty_write(f"\nscrittura #{p.id}: scaduta, rifiutata\n")
+                elif ans == "":
+                    self.decide(p, Exit(5, f"scrittura #{p.id}: sessione in chiusura"))
+                else:
+                    continue
+                break
+            if popup is not None and popup.poll() is None:
+                popup.kill()                                # deciso dalla console o scaduto
+        self.reject_all()
+
+    def reject_all(self):
+        while True:
+            try:
+                p = self.queue.get_nowait()
+            except queue.Empty:
+                return
+            self.decide(p, Exit(5, f"scrittura #{p.id}: sessione chiusa"))
+
+    def record_write(self, aid, method, url, rule, note, body, digest, status="approvata", path=None):
+        """Copia completa di ogni scrittura approvata (le azioni risultano a nome dell'operatore)."""
+        WRITES.mkdir(mode=0o700, exist_ok=True)
+        path = path or WRITES / f"{time.strftime('%Y%m%dT%H%M%S')}-{self.api.name}-{aid}.json"
+        rec = {"id": aid, "api": self.api.name, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "method": method,
+               "url": self.api.base + url[len(self.api.prefix):], "rule": rule, "note": note, "sha256": digest,
+               "status": status, "body": body}
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode())
+        finally:
+            os.close(fd)
+        return path
+
+    def http(self, method, url, data, full):
+        api = self.api
+        if api.pin:
+            # Certificato auto-firmato senza il nome dell'host (es. SolidFire): al posto di CA e nome vale
+            # l'impronta SHA-256 del certificato, controllata prima che esca il segreto.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        else:
+            ctx = ssl.create_default_context(cafile=api.ca)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        conn = http.client.HTTPSConnection(api.host, api.port, context=ctx, timeout=api.connect_to)
+        try:
+            conn.connect()
+            if api.pin and not hmac.compare_digest(hashlib.sha256(conn.sock.getpeercert(True) or b"").digest(), api.pin):
+                raise ssl.SSLError("certificato del server diverso dal pin")
+            conn.sock.settimeout(api.read_to)
+            conn.putrequest(method, url, skip_accept_encoding=True)
+            conn.putheader("Accept", "application/json")
+            conn.putheader("User-Agent", "rapi/1")
+            if data is not None:
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(data)))
+            conn.putheader(api.auth_header, api.auth_prefix + self.secret)   # unico punto in cui esce il segreto
+            conn.endheaders(data)
+            resp = conn.getresponse()
+            limit = MAX_RESP_OUT if full else MAX_RESP
+            raw = resp.read(limit + 1)
+            status, headers = resp.status, resp.getheaders()
+        except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+            raise Exit(6, self.scrub_text(f"rete/TLS verso {api.host}:{api.port}: {type(e).__name__}: {e}", "errore"))
+        finally:
+            conn.close()
+        out = {}
+        for k, v in headers:
+            k = k.lower()
+            if k not in KEEP_HEADERS and not k.startswith("x-ratelimit-"):
+                continue
+            v = self.scrub_text(v, f"header {k}")
+            if k == "location":
+                u = urlsplit(v)
+                v = u.path + (f"?{u.query}" if u.query else "")
+            out[k] = v
+        truncated = len(raw) > limit
+        raw = self.scrub_bytes(raw[:limit], "body")
+        env = {"status": status, "headers": out}
+        body = raw.decode("utf-8", "replace")
+        if "json" in out.get("content-type", "") and not truncated and body:
+            try:
+                body = json.loads(body)
+            except json.JSONDecodeError:
+                pass
+        env["body"] = body
+        if truncated:
+            env["truncated"] = f"risposta oltre {limit >> 20} MiB, troncata: ripeti con --out <file>"
+        return env
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        sess = self.server.session
+        _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != os.getuid():
+            return
+        line = self.rfile.readline(MAX_MSG + 1)
+        try:
+            if len(line) > MAX_MSG:
+                raise Exit(2, "richiesta troppo grande")
+            reply = sess.dispatch(json.loads(line))
+        except Exit as e:
+            reply = {"ok": False, "exit": e.code, "error": sess.scrub_text(e.msg, "errore")}
+        except Exception as e:                       # mai il testo dell'eccezione: potrebbe contenere dati
+            reply = {"ok": False, "exit": 2, "error": f"errore interno ({type(e).__name__})"}
+        self.wfile.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+def sock_path(name):
+    return SOCKDIR / f"{name}.sock"
+
+
+def cmd_open(name, secret_fd=None):
+    api = load_api(name)
+    policy = Policy(api.policy_path, name)          # policy non valida: non si parte
+    if secret_fd is None and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Exit(2, "'rapi open' va lanciato a mano da un terminale dedicato")
+    make_undumpable()
+    SOCKDIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(SOCKDIR, 0o700)
+    sp = sock_path(name)
+    if sp.exists():
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(sp))
+            raise Exit(2, f"{name}: sessione già aperta")
+        except (ConnectionRefusedError, FileNotFoundError):
+            sp.unlink(missing_ok=True)              # socket orfano
+    secret = secret_from_fd(secret_fd) if secret_fd is not None else secret_from_vault(api.vault_entry)
+    if len(secret) < 8 or any(c < 0x21 or c > 0x7e for c in secret):
+        zero(secret)
+        raise Exit(2, f"voce {api.vault_entry}: token vuoto o con caratteri non stampabili")
+    try:
+        # Console sul terminale di controllo di questo processo: un altro processo dello stesso utente non può
+        # scriverci input (TIOCSTI richiede CAP_SYS_ADMIN). Mai approvazioni via socket.
+        tty = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        tty = None
+    sess = Session(api, policy, secret, tty)
+    warn = lock_memory()
+    old = os.umask(0o177)
+    try:
+        srv = Server(str(sp), Handler)
+    finally:
+        os.umask(old)
+    os.chmod(sp, 0o600)
+    srv.session = sess
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: sess.stop.set())
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
+    th.start()
+    if warn:
+        sess.say(warn)
+    writes = sum(r.cls == "write" for r in policy.rules)
+    sess.say(f"{name} aperta: {api.base}, TTL {api.ttl}s, policy {api.policy_path.relative_to(REPO)} "
+             f"({len(policy.rules)} regole di cui {writes} di scrittura, {len(policy.denies)} deny). "
+             f"Console di approvazione: {'questo terminale' if tty is not None else 'assente, scritture rifiutate'}. "
+             f"Ctrl-C o chiusura del terminale per terminare.")
+    sess.log_line(["open", "-", "-", "-", "-", "-", "-", "-"])
+    try:
+        sess.console_loop()
+    finally:
+        sess.stop.set()
+        sess.reject_all()
+        srv.shutdown()
+        srv.server_close()
+        sp.unlink(missing_ok=True)
+        zero(secret)
+        if tty is not None:
+            os.close(tty)
+        sess.log_line(["close", "-", "-", "-", "-", "-", "-", "-"])
+        sess.say(f"{name} chiusa")
+    return 0
+
+
+# ---------------------------------------------------------------- client (Claude)
+
+def rpc(name, msg, timeout=600):
+    if not NAME_RE.fullmatch(name):
+        raise Exit(2, f"nome API non valido: {name!r}")
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_path(name)))
+    except (FileNotFoundError, ConnectionRefusedError):
+        s.close()
+        raise Exit(4, f"sessione {name} non aperta: chiedi all'operatore 'rapi open {name}'")
+    with s:
+        _, uid, _ = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != os.getuid():
+            raise Exit(2, "il socket non appartiene al proprio utente")
+        s.sendall((json.dumps(msg) + "\n").encode())
+        buf = bytearray()
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(1 << 16)
+            if not chunk:
+                break
+            buf += chunk
+    if not buf:
+        raise Exit(4, f"sessione {name} chiusa durante la richiesta")
+    reply = json.loads(buf)
+    if not reply.get("ok"):
+        raise Exit(reply.get("exit", 2), reply.get("error", "errore"))
+    return reply
+
+
+def read_body_arg(arg):
+    if arg is None:
+        return None
+    if arg == "-":
+        data = sys.stdin.buffer.read(MAX_BODY + 1)
+    elif arg.startswith("@"):
+        try:
+            with open(arg[1:], "rb") as f:
+                data = f.read(MAX_BODY + 1)
+        except OSError as e:
+            raise Exit(2, f"body: {e}")
+    else:
+        raise Exit(2, "--body vuole @file oppure - (stdin)")
+    if len(data) > MAX_BODY:
+        raise Exit(2, "body oltre 1 MiB")
+    text = data.decode("utf-8")
+    parse_body(text)
+    return text
+
+
+def cmd_call(a, cls):
+    body = read_body_arg(a.body)
+    msg = {"op": "call", "class": cls, "method": a.method.upper(), "path": a.path,
+           "query": getattr(a, "query", None) or [], "body": body, "full": bool(getattr(a, "out", None)),
+           "note": getattr(a, "note", None)}
+    env = rpc(a.name, msg)["envelope"]
+    if getattr(a, "out", None):
+        b = env["body"]
+        text = b if isinstance(b, str) else json.dumps(b, ensure_ascii=False, indent=2)
+        Path(a.out).write_text(text)
+        env["body"] = {"saved_to": a.out, "bytes": len(text.encode())}
+    print(json.dumps(env, ensure_ascii=False))
+    return 0 if 200 <= env["status"] < 300 else 1
+
+
+def cmd_status(name):
+    names = [name] if name else sorted(p.name[:-5] for p in SOCKDIR.glob("*.sock")) if SOCKDIR.is_dir() else []
+    if not names:
+        print("nessuna sessione aperta")
+        return 0
+    rc = 0
+    for n in names:
+        try:
+            st = rpc(n, {"op": "status"}, timeout=5)["status"]
+            t = st["ttl_left"]
+            print(f"{n}\taperta\t{st['base_url']}\tTTL {t // 3600}h{t % 3600 // 60:02d}m\t"
+                  f"richieste {st['requests']}\tin attesa {st['pending']}")
+        except Exit as e:
+            print(f"{n}\tchiusa\t{e.msg}")
+            rc = 4 if name else rc
+    return rc
+
+
+def cmd_close(name):
+    try:
+        rpc(name, {"op": "close"}, timeout=5)
+        print(f"{name}: chiusura richiesta")
+    except Exit as e:
+        if e.code != 4:
+            raise
+        print(f"{name}: già chiusa")
+    return 0
+
+
+def cmd_policy(a):
+    if a.action != "check":
+        raise Exit(2, "uso: rapi policy <nome> check <METODO> <path> [--body @file|-]")
+    api = load_api(a.name)
+    policy = Policy(api.policy_path, a.name)
+    method = a.method.upper()
+    if method not in METHODS:
+        raise Exit(2, f"metodo non valido: {a.method}")
+    segs, pairs = canonicalize(a.path)
+    r = policy.classify(method, segs, parse_body(read_body_arg(a.body)))
+    print(json.dumps({"allowed": True, "class": r.cls, "command": "rapi read" if r.cls == "read" else "rapi send",
+                      "rule": r.label, "path": "/" + "/".join(segs), "query": pairs}, ensure_ascii=False))
+    return 0
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="rapi", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    o = sub.add_parser("open")
+    o.add_argument("name")
+    o.add_argument("--secret-fd", type=int, help=argparse.SUPPRESS)        # solo test
+    sub.add_parser("close").add_argument("name")
+    sub.add_parser("status").add_argument("name", nargs="?")
+    pc = sub.add_parser("policy")
+    for x in ("name", "action", "method", "path"):
+        pc.add_argument(x)
+    pc.add_argument("--body")
+    for cmd in ("read", "send"):
+        c = sub.add_parser(cmd)
+        for x in ("name", "method", "path"):
+            c.add_argument(x)
+        c.add_argument("--body", required=cmd == "send")
+        if cmd == "read":
+            c.add_argument("--query", action="append", metavar="k=v")
+            c.add_argument("--out")
+        else:
+            c.add_argument("--note")
+    a = p.parse_args(argv)
+    try:
+        if a.cmd == "open":
+            return cmd_open(a.name, a.secret_fd)
+        if a.cmd == "close":
+            return cmd_close(a.name)
+        if a.cmd == "status":
+            return cmd_status(a.name)
+        if a.cmd == "policy":
+            return cmd_policy(a)
+        return cmd_call(a, "read" if a.cmd == "read" else "write")
+    except Exit as e:
+        print(f"rapi: {e.msg}", file=sys.stderr)
+        return e.code
+    except UnicodeDecodeError:
+        print("rapi: body non UTF-8", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

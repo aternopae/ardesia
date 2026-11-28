@@ -1,0 +1,32 @@
+#!/bin/bash
+# dnfupd - "dnf update -y" via hop in una sessione tmux, quando l'install non passa da Foreman
+# (MODIFICA).
+#   dnfupd -f file [-y]    una finestra tmux per riga; host sulla stessa riga in sequenza
+#                          (si ferma al primo errore della riga)
+# Senza -y: simulazione. Log per host in ~/dnfupd-<data>/<host>.log, inizio/fine e rc in <host>.st.
+# Seguire con: tmux attach -t dnfupd    | esito: grep END ~/dnfupd-<data>/*.st
+set -u
+BIN=$(dirname "$(readlink -f "$0")"); HOP="$BIN/hop"
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+groups=(); yes=0
+while getopts ":f:yh" o; do
+  case $o in f) mapfile -t groups < <(sed 's/#.*//; s/\r//' "$OPTARG" | grep -v '^[[:space:]]*$') ;; y) yes=1 ;; *) usage ;; esac
+done
+[ ${#groups[@]} -gt 0 ] || usage
+if [ "$yes" -eq 0 ]; then
+  echo "SIMULAZIONE: ${#groups[@]} finestre tmux; rilancia con -y."
+  for g in "${groups[@]}"; do echo "  finestra: $g"; done; exit 0
+fi
+S=dnfupd; d=~/dnfupd-$(date +%Y%m%d-%H%M%S); mkdir -p "$d"
+tmux has-session -t "$S" 2>/dev/null && { echo "sessione tmux '$S' già attiva: chiudila prima"; exit 1; }
+tmux new-session -d -s "$S" -n ctl
+tmux set-option -t "$S" remain-on-exit on >/dev/null
+for g in "${groups[@]}"; do
+  cmd=""
+  for h in $g; do
+    cmd+="echo \"\$(date -Is) START\" >> $d/$h.st; $HOP -n $h 'dnf update -y' 2>&1 | tee $d/$h.log; rc=\${PIPESTATUS[0]}; echo \"\$(date -Is) END rc=\$rc\" >> $d/$h.st; [ \$rc -eq 0 ] || exit \$rc; "
+  done
+  first=${g%% *}
+  tmux new-window -t "$S" -n "${first%%.*}" "bash -c '$cmd'"
+done
+echo "avviato: tmux attach -t $S   | log: $d"

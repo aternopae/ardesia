@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# rx <host> '<comando>'      esegue <comando> su <host> via bastion + hop
+# rx <host> <<'EOF'          forma heredoc: il comando arriva da stdin (zero problemi di quoting)
+# ...
+# EOF
+# Il comando viaggia codificato in base64: pipe, ';' e glob vengono eseguiti sul TARGET.
+# rx -u <utente> ...         esegue il comando come <utente> (su - <utente>) sul target
+# rx get [--force] [--max MB] [--sensitive] <host> <file-remoto> [destinazione]
+#     scarica un file (sha256 verificato). Senza destinazione e da terminale: finestra "Salva con nome" di Windows
+#     (cartella RX_WINDIR, default C:\temp). File sensibili (chiavi, shadow, ...) bloccati: --sensitive solo da terminale.
+# rx put [--force] [--max MB] [--mode 0644] [--owner u:g] <host> [file-locale] <file-remoto>
+#     carica un file: temporaneo + sha256 + mv atomico; esistente solo con --force (backup .rxbak-<data>);
+#     nuovo root:root 0644 salvo --owner/--mode; sovrascritto: proprietario e permessi del vecchio. Dietro hop: serve il proxy.
+#     Limite RX_MAX_MB (default 150). Exit: 7 sha256 diverso, 8 sensibile, 9 troppo grande, 10 esiste già.
+# Bastion che inizia con '=' in inventario: il target è il bastion stesso (niente hop).
+# Bastion '-': routing diretto, ssh al target (alias in ~/.ssh/config, master aperta dall'utente).
+# Bastion '-net': routing diretto verso apparato di rete (switch): niente bash/base64, le righe
+#   del comando vanno così come sono alla CLI; timeout RX_TIMEOUT (default 60s); modo RX_NET
+#   (tty default, exec, stdin); RX_DEBUG=1 -> ssh -v.
+# Host dietro hop, strada RX_VIA: auto (default: proxy se 'rxm proxy up' è attivo per il bastion, altrimenti hop),
+#   hop, proxy. Proxy = ssh diretto al target attraverso la master del bastion, firmato dall'agent keychain del
+#   bastion inoltrato (rxm proxy), host key da ~/.rx/known_hosts.<master> (rxm hostkeys, registrate da sole se
+#   mancano), logger di audit sul bastion come hop, master per target 10 minuti.
+set -euo pipefail
+RXDIR="$HOME/.rx"
+INV="${RX_INVENTORY:-$RXDIR/inventory.tsv}"   # host<TAB>bastion<TAB>ambiente
+LOG="$RXDIR/rx.log"
+CMDIR="$RXDIR/cm"
+MAXMB="${RX_MAX_MB:-150}"
+# Wrapper sul bastion che salta al target (bastion/bin/hop, o quello del cliente). Va nella riga di comando remota:
+# la tilde si espande sul bastion.
+HOP="${RX_HOP:-~/scripts/bin/hop}"
+
+die() { echo "rx: $*" >&2; exit "${2:-2}"; }
+fail() { echo "rx: $1" >&2; exit "$2"; }
+need_tty() { [[ -t 0 && -t 1 ]] || die "$1 solo da terminale (lanciato a mano dall'operatore)"; }
+
+# --- host, master, strada ------------------------------------------------------------------------------------------
+
+resolve_host() {   # imposta host e bastion
+  bastion=$(awk -F'\t' -v h="$host" '$1==h {print $2; exit}' "$INV")
+  if [[ -z "$bastion" && "$host" != *.* ]]; then   # nome corto: accettato solo se univoco
+    local match; match=$(awk -F'\t' -v h="$host" '!/^#/ && index($1, h".")==1 {print $1"\t"$2}' "$INV")
+    [[ $(grep -c . <<<"$match") -le 1 ]] || { echo "rx: '$host' ambiguo:" >&2; cut -f1 <<<"$match" >&2; exit 3; }
+    [[ -n "$match" ]] && { host="${match%%$'\t'*}"; bastion="${match#*$'\t'}"; }
+  fi
+  [[ -n "$bastion" ]] || fail "host '$host' non in inventario ($INV)" 3
+}
+
+check_master() {   # imposta target e master; master rxm chiusa: fermati subito, senza tentativi (lockout)
+  case "$bastion" in -|-net) target="$host" ;; *) target="${bastion#=}" ;; esac
+  master=$(awk -F'\t' -v t="$target" '!/^#/ && ($1==t || $2==t) {print $1; exit}' "${RX_MASTERS:-$RXDIR/masters.tsv}" 2>/dev/null || true)
+  if [[ -n "$master" ]] && ! ssh -o ControlPath="$CMDIR/$master" -O check "$master" >/dev/null 2>&1; then
+    fail "master '$master' ($target) chiusa: l'utente deve lanciare 'rxm open $master'" 4
+  fi
+}
+
+choose_via() {   # imposta use_proxy, sock, khf per gli host dietro hop (RX_VIA)
+  local via="${RX_VIA:-auto}" why="" hk
+  use_proxy=0
+  [[ "$via" =~ ^(auto|hop|proxy)$ ]] || die "RX_VIA non valido: $via (auto|hop|proxy)"
+  [[ "$bastion" =~ ^[0-9.]+$ && "$via" != hop ]] || return 0
+  sock="$RXDIR/agents/$master.sock"; khf="$RXDIR/known_hosts.$master"
+  if [[ -z "$master" ]]; then why="nessuna master rxm per il bastion $bastion"
+  elif [[ ! "$host" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then why="nome host non adatto: $host"
+  elif [[ ! -S "$sock" ]] || ! SSH_AUTH_SOCK="$sock" timeout 5 ssh-add -l >/dev/null 2>&1; then
+    why="proxy di $master non attivo o keychain non sbloccato ('rxm proxy up $master')"
+  else
+    if ! awk -v h="$host" '$1==h {f=1} END {exit !f}' "$khf" 2>/dev/null; then
+      hk=0; "${RXM:-rxm}" hostkeys "$host" >&2 || hk=$?   # solo aggiunte: una chiave cambiata ferma tutto
+      [[ $hk -ne 5 ]] || fail "host key di $host cambiata: nessun comando eseguito" 5
+    fi
+    if awk -v h="$host" '$1==h {f=1} END {exit !f}' "$khf" 2>/dev/null; then use_proxy=1
+    else why="host key di $host non registrate ('rxm hostkeys $host')"; fi
+  fi
+  [[ $use_proxy -eq 1 || "$via" == auto ]] || fail "RX_VIA=proxy ma $why" 3
+}
+
+# Nel log i token non finiscono mai: "Bearer <x>" e i JWT (eyJ...) vengono mascherati.
+mask() { printf '%s' "$1" | tr '\n' ' ' | sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1<redatto>/g; s/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/<redatto-jwt>/g'; }
+
+rxlog() {   # testo già mascherato
+  local logb="$bastion"
+  [[ "$bastion" =~ ^[0-9.]+$ ]] && { [[ $use_proxy -eq 1 ]] && logb="$bastion/proxy" || logb="$bastion/hop"; }
+  mkdir -p "$RXDIR"
+  printf '%s\t%s\t%s%s\t%s\n' "$(date -Is)" "$logb" "${as_user:+$as_user@}" "$host" "$1" >> "$LOG"
+}
+
+audit() {   # via proxy: traccia sul bastion come hop di sistema, più il comando; senza traccia niente comando
+  [[ $use_proxy -eq 1 ]] || return 0
+  local b64log; b64log=$(printf '%s' "${as_user:+[$as_user] }${1:0:300}" | base64 -w0)
+  ssh -o ControlPath="$CMDIR/$master" -o ControlMaster=no -o BatchMode=yes "$master" \
+      "logger \"\$USER use root account on $host\" && logger -t rx-proxy \"\$USER@$host: \$(echo $b64log | base64 -d)\"" </dev/null ||
+    fail "logger di audit fallito su $master: comando non eseguito" 6
+}
+
+proxy_opts() {   # imposta po (opzioni ssh verso il target via proxy)
+  # Il salto passa solo dalla master esistente: nessuna autenticazione nuova verso il bastion.
+  local jump cp
+  jump="ssh -o ControlPath=$CMDIR/$master -o ControlMaster=no -o BatchMode=yes -o IdentityAgent=none -o IdentityFile=none"
+  jump+=" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -W %h:%p $master"
+  cp="$CMDIR/t.$master.$host"; (( ${#cp} <= 86 )) || cp="$CMDIR/t.$master.$(printf '%s' "$host" | md5sum | cut -c1-12)"
+  po=(-l "${RX_PROXY_USER:-root}" -o ProxyCommand="$jump" -o IdentityAgent="$sock" -o IdentityFile=none -o IdentitiesOnly=no
+      -o UserKnownHostsFile="$khf" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes
+      -o ControlMaster=auto -o ControlPath="$cp" -o ControlPersist=10m -o BatchMode=yes -o ConnectTimeout=15)
+  # Target senza kex post-quantum (crypto-policy del cliente): niente warning nell'output, se il client lo permette.
+  ssh -G -o WarnWeakCrypto=no-pq-kex localhost >/dev/null 2>&1 && po+=(-o WarnWeakCrypto=no-pq-kex)
+  return 0
+}
+
+# Esegue la stringa di shell $1 sul target lungo la strada scelta. Lo stdin di rx arriva al comando remoto.
+remote() {
+  local rc=0
+  case "$bastion" in
+    -)   ssh -o BatchMode=yes "$host" "$1" || rc=$? ;;
+    =*)  ssh -o BatchMode=yes "${bastion#=}" "$1" || rc=$? ;;
+    *)   if [[ $use_proxy -eq 1 ]]; then
+           proxy_opts; ssh "${po[@]}" "$host" "$1" || rc=$?
+           [[ $rc -ne 255 ]] || echo "rx: errore ssh via proxy verso $host (rc 255). Host key cambiata? 'rxm hostkeys $host'. Strada classica: RX_VIA=hop" >&2
+         else
+           ssh -o BatchMode=yes "$bastion" "$HOP $host '$1'" || rc=$?
+         fi ;;
+  esac
+  return $rc
+}
+
+# Script bash per il target: viaggia in base64 come file (process substitution).
+script() { printf 'bash <(echo %s | base64 -d)' "$(printf '%s' "$1" | base64 -w0)"; }
+
+# --- trasferimento file --------------------------------------------------------------------------------------------
+
+# Percorsi che non si scaricano senza --sensitive (oltre al contenuto con una chiave privata).
+is_sensitive_path() {
+  local p="${1,,}"
+  [[ "$p" =~ ^/etc/g?shadow || "$p" =~ /id_(rsa|dsa|ecdsa|ed25519)(_sk)?$ || "$p" =~ ^/etc/ssh/ssh_host_.*_key$ \
+     || "$p" =~ \.(key|p12|pfx|jks|keystore|kdbx)$ || "$p" =~ (^|/)(\.env|\.netrc|\.pgpass|\.git-credentials)$ ]]
+}
+
+win_dialog() {   # save|open <nome proposto>: percorso WSL scelto nella finestra di Windows, vuoto se annullato
+  command -v powershell.exe >/dev/null || die "powershell.exe non disponibile: indica il percorso"
+  local kind="SaveFileDialog" ps enc out q="'" nm
+  [[ "$1" == open ]] && kind="OpenFileDialog"
+  nm="${2//$q/$q$q}"   # apici raddoppiati per la stringa PowerShell
+  ps="Add-Type -AssemblyName System.Windows.Forms
+\$f = New-Object System.Windows.Forms.Form -Property @{TopMost = \$true}
+\$d = New-Object System.Windows.Forms.$kind
+\$d.InitialDirectory = '${RX_WINDIR:-C:\\temp}'
+\$d.FileName = '$nm'
+if (\$d.ShowDialog(\$f) -eq 'OK') { [Console]::Out.Write(\$d.FileName) }"
+  enc=$(printf '%s' "$ps" | iconv -f utf-8 -t utf-16le | base64 -w0)
+  out=$(powershell.exe -NoProfile -STA -EncodedCommand "$enc" 2>/dev/null | tr -d '\r') || true
+  [[ -n "$out" ]] && wslpath -u "$out"
+  return 0
+}
+
+do_get() {
+  local force=0 sens=0 max="$MAXMB" rpath dest pre st sz pk rsum lsum part b64p
+  while [[ "${1:-}" == --* ]]; do
+    case "$1" in --force) force=1 ;; --sensitive) sens=1 ;; --max) max="${2:?--max richiede MB}"; shift ;; *) die "opzione sconosciuta: $1" ;; esac
+    shift
+  done
+  [[ $# -ge 2 && $# -le 3 ]] || die "uso: rx get [--force] [--max MB] [--sensitive] <host> <file-remoto> [destinazione]"
+  host="$1"; rpath="$2"; dest="${3:-}"
+  [[ "$max" =~ ^[0-9]+$ ]] || die "--max non valido: $max"
+  [[ "$rpath" == /* && "$rpath" != *$'\n'* ]] || die "il file remoto va indicato con il percorso assoluto"
+  [[ $sens -eq 0 ]] || need_tty "--sensitive"
+  if is_sensitive_path "$rpath" && [[ $sens -eq 0 ]]; then fail "$rpath: file sensibile, non scaricato (--sensitive solo da terminale)" 8; fi
+  resolve_host; [[ "$bastion" != -net ]] || die "get non supportato su apparati di rete"
+  check_master; choose_via
+  b64p=$(printf '%s' "$rpath" | base64 -w0)
+  pre=$(remote "$(script "p=\$(echo $b64p | base64 -d)
+[ -e \"\$p\" ] || { echo 'RXERR file assente'; exit 0; }
+[ -f \"\$p\" ] || { echo 'RXERR non è un file regolare'; exit 0; }
+[ -r \"\$p\" ] || { echo 'RXERR non leggibile'; exit 0; }
+sz=\$(stat -L -c %s \"\$p\")
+[ \"\$sz\" -le $((max * 1048576)) ] || { echo \"RXBIG \$sz\"; exit 0; }
+pk=0; head -c 65536 \"\$p\" | grep -q 'PRIVATE KEY-----' && pk=1
+echo \"RXOK \$sz \$pk \$(sha256sum \"\$p\" | cut -d' ' -f1)\"") </dev/null" </dev/null) || fail "controllo preliminare su $host fallito" 1
+  st=$(grep -E '^RX(OK|ERR|BIG)' <<<"$pre" | tail -1)
+  case "$st" in
+    RXOK*)  read -r _ sz pk rsum <<<"$st" ;;
+    RXBIG*) fail "$rpath: ${st#RXBIG } byte, oltre il limite di $max MB (--max)" 9 ;;
+    RXERR*) fail "$host:$rpath: ${st#RXERR }" 1 ;;
+    *)      fail "risposta inattesa dal controllo preliminare su $host" 1 ;;
+  esac
+  [[ "$pk" == 0 || $sens -eq 1 ]] || fail "$rpath contiene una chiave privata: non scaricato (--sensitive solo da terminale)" 8
+  if [[ -z "$dest" ]]; then
+    need_tty "rx get senza destinazione"
+    dest=$(win_dialog save "${rpath##*/}"); [[ -n "$dest" ]] || { echo "annullato"; exit 0; }
+  elif [[ -d "$dest" ]]; then dest="${dest%/}/${rpath##*/}"; fi
+  [[ ! -e "$dest" || $force -eq 1 ]] || fail "$dest esiste già (--force per sovrascrivere)" 10
+  rxlog "get $rpath -> $dest $sz sha256:${rsum:0:12}"
+  audit "get $rpath"
+  part="$dest.rxpart"; rm -f "$part"
+  if [[ "$bastion" =~ ^[0-9.]+$ && $use_proxy -eq 0 ]]; then
+    # via hop: base64 tra marcatori (eventuali banner non sporcano il file)
+    remote "$(script "echo RXB64-INIZIO; base64 -w76 -- \"\$(echo $b64p | base64 -d)\"; echo RXB64-FINE") </dev/null" </dev/null \
+      | sed -n '/^RXB64-INIZIO$/,/^RXB64-FINE$/{//!p}' | base64 -d > "$part" || { rm -f "$part"; fail "trasferimento fallito" 1; }
+  else
+    remote "cat -- \"\$(echo $b64p | base64 -d)\"" </dev/null > "$part" || { rm -f "$part"; fail "trasferimento fallito" 1; }
+  fi
+  lsum=$(sha256sum "$part" | cut -d' ' -f1)
+  [[ "$lsum" == "$rsum" ]] || { rm -f "$part"; fail "sha256 diverso (file cambiato durante il trasferimento?): scaricamento scartato" 7; }
+  mv -f "$part" "$dest"
+  echo "get $host:$rpath -> $dest ($sz byte, sha256 ${rsum:0:16}…)"
+}
+
+do_put() {
+  local force=0 max="$MAXMB" mode="" owner="" lpath rpath sz lsum b64p out
+  while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+      --force) force=1 ;;
+      --max)   max="${2:?--max richiede MB}"; shift ;;
+      --mode)  mode="${2:?--mode richiede i permessi}"; shift ;;
+      --owner) owner="${2:?--owner richiede utente[:gruppo]}"; shift ;;
+      *) die "opzione sconosciuta: $1" ;;
+    esac
+    shift
+  done
+  case $# in
+    2) host="$1"; rpath="$2"; need_tty "rx put senza file locale"
+       lpath=$(win_dialog open ""); [[ -n "$lpath" ]] || { echo "annullato"; exit 0; } ;;
+    3) host="$1"; lpath="$2"; rpath="$3" ;;
+    *) die "uso: rx put [--force] [--max MB] [--mode 0644] [--owner u:g] <host> [file-locale] <file-remoto>" ;;
+  esac
+  [[ "$max" =~ ^[0-9]+$ ]] || die "--max non valido: $max"
+  [[ -z "$mode" || "$mode" =~ ^[0-7]{3,4}$ ]] || die "--mode non valido: $mode"
+  [[ -z "$owner" || "$owner" =~ ^[a-z_][a-z0-9_.-]*(:[a-z_][a-z0-9_.-]*)?$ ]] || die "--owner non valido: $owner"
+  [[ "$rpath" == /* && "$rpath" != */ && "$rpath" != *$'\n'* ]] || die "il file remoto va indicato con il percorso assoluto"
+  [[ -f "$lpath" && -r "$lpath" ]] || die "file locale non trovato o non leggibile: $lpath"
+  sz=$(stat -L -c %s "$lpath")
+  (( sz <= max * 1048576 )) || fail "$lpath: $sz byte, oltre il limite di $max MB (--max)" 9
+  resolve_host; [[ "$bastion" != -net ]] || die "put non supportato su apparati di rete"
+  check_master; choose_via
+  [[ ! "$bastion" =~ ^[0-9.]+$ || $use_proxy -eq 1 ]] || fail "put dietro hop richiede il proxy: 'rxm proxy up $master'" 3
+  lsum=$(sha256sum "$lpath" | cut -d' ' -f1)
+  b64p=$(printf '%s' "$rpath" | base64 -w0)
+  rxlog "put $lpath -> $rpath $sz sha256:${lsum:0:12}$( ((force)) && echo ' force')${mode:+ mode=$mode}${owner:+ owner=$owner}"
+  audit "put $rpath ($sz byte)"
+  out=$(remote "$(script "set -e; umask 077
+p=\$(echo $b64p | base64 -d); d=\$(dirname \"\$p\")
+[ -d \"\$d\" ] || { echo 'RXERR directory assente'; exit 0; }
+[ -e \"\$p\" ] && [ ! -f \"\$p\" ] && { echo 'RXERR la destinazione non è un file regolare'; exit 0; }
+[ -e \"\$p\" ] && [ $force -ne 1 ] && { echo 'RXEXISTS'; exit 0; }
+av=\$(df -PB1 \"\$d\" | awk 'NR==2 {print \$4}'); [ \"\$av\" -gt $((sz + 1048576)) ] || { echo \"RXERR spazio insufficiente (\$av byte liberi)\"; exit 0; }
+t=\$(mktemp \"\$d/.rxput.XXXXXX\"); trap 'rm -f \"\$t\"' EXIT
+cat > \"\$t\"
+s=\$(sha256sum \"\$t\" | cut -d' ' -f1); [ \"\$s\" = $lsum ] || { echo \"RXSHA \$s\"; exit 0; }
+bk=-
+if [ -e \"\$p\" ]; then bk=\"\$p.rxbak-\$(date +%Y%m%d%H%M%S)\"; cp -p \"\$p\" \"\$bk\"
+  chown --reference=\"\$p\" \"\$t\"; chmod --reference=\"\$p\" \"\$t\"
+else chown root:root \"\$t\"; chmod 0644 \"\$t\"; fi
+${owner:+chown '$owner' \"\$t\"}
+${mode:+chmod '$mode' \"\$t\"}
+mv -f \"\$t\" \"\$p\"; trap - EXIT
+command -v restorecon >/dev/null 2>&1 && restorecon \"\$p\" 2>/dev/null || true
+echo \"RXOK \$bk \$(stat -c '%U:%G %a' \"\$p\")\"")" < "$lpath") || fail "trasferimento verso $host fallito" 1
+  st=$(grep -E '^RX(OK|ERR|EXISTS|SHA)' <<<"$out" | tail -1)
+  case "$st" in
+    RXOK*)     read -r _ bk perm <<<"$st"
+               echo "put $lpath -> $host:$rpath ($sz byte, sha256 ${lsum:0:16}…, $perm, backup: $bk)" ;;
+    RXEXISTS)  fail "$host:$rpath esiste già (--force: backup .rxbak-<data> e sovrascrittura)" 10 ;;
+    RXSHA*)    fail "sha256 diverso sul target: file scartato, destinazione intatta" 7 ;;
+    RXERR*)    fail "$host:$rpath: ${st#RXERR }" 1 ;;
+    *)         fail "risposta inattesa da $host: esito da verificare a mano" 1 ;;
+  esac
+}
+
+# --- main ----------------------------------------------------------------------------------------------------------
+
+as_user=""; use_proxy=0; sock=""; khf=""; master=""
+case "${1:-}" in
+  get) shift; do_get "$@"; exit 0 ;;
+  put) shift; do_put "$@"; exit 0 ;;
+esac
+if [[ "${1:-}" == "-u" ]]; then as_user="${2:?rx: -u richiede un utente}"; shift 2; fi
+[[ $# -ge 1 ]] || { echo "uso: rx [-u utente] <host> '<comando>'  |  rx [-u utente] <host> <<'EOF' ... EOF  |  rx get|put ..." >&2; exit 2; }
+host="$1"; shift
+[[ "$host" != get && "$host" != put ]] || die "'$host' è un sottocomando"
+if [[ $# -ge 1 ]]; then cmd="$*"; else cmd="$(cat)"; fi
+[[ -n "${cmd//[[:space:]]/}" ]] || die "comando vuoto"
+resolve_host
+[[ "$as_user" =~ ^[A-Za-z0-9_.-]*$ ]] || die "utente non valido: $as_user"
+# Lo script va a bash come file (process substitution) e stdin è chiuso: un ssh/hop dentro lo script
+# senza -n non può "mangiarsi" il resto dello script.
+run="$(script "$cmd") </dev/null"
+if [[ -n "$as_user" ]]; then
+  # Niente 'su -': su alcuni bastion il profilo lancia una shell di audit che senza tty muore e perde il comando.
+  # Shell non di login + ~/.bash_profile dell'utente (PATH, alias); sudo -n non chiede mai password.
+  run="sudo -n -u $as_user -H bash --noprofile --norc -c \"source ~/.bash_profile >/dev/null 2>&1; cd; $run\""
+fi
+check_master
+logcmd=$(mask "$cmd")
+choose_via
+rxlog "$logcmd"
+if [[ "$bastion" == -net ]]; then
+  [[ -z "$as_user" ]] || die "-u non supportato su apparati di rete"
+  # RX_NET: tty (pty forzato, righe su stdin + quit finale), exec (un comando per canale), stdin (senza pty)
+  so=(${RX_DEBUG:+-v} -o BatchMode=yes)
+  case "${RX_NET:-tty}" in
+    exec)  timeout "${RX_TIMEOUT:-60}" ssh "${so[@]}" "$host" "$cmd" ;;
+    stdin) timeout "${RX_TIMEOUT:-60}" ssh "${so[@]}" -T "$host" <<<"$cmd" ;;
+    *)     timeout "${RX_TIMEOUT:-60}" ssh "${so[@]}" -tt "$host" <<<"$cmd"$'\nquit' 2>&1 | tr -d '\r\000' ;;
+  esac
+  exit $?
+fi
+audit "$logcmd"
+rc=0; remote "$run" || rc=$?
+exit $rc

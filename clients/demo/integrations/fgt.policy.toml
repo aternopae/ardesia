@@ -1,0 +1,65 @@
+# Policy di rapi per demo-fgt (descrittore: fgt.md). Default deny: passa solo ciò che corrisponde a una regola.
+# Classe read -> 'rapi read', write -> 'rapi send'. Il processo la carica a 'rapi open': una modifica vale dalla
+# sessione successiva. Prova a secco: rapi policy demo-fgt check <METODO> <path>
+# FortiOS REST API: /api/v2/cmdb (configurazione), /api/v2/monitor (stato), /api/v2/log (log). Il token ha già un
+# profilo in sola lettura sul FortiGate: questa policy è la seconda cintura, non l'unica.
+
+[meta]
+api = "demo-fgt"
+version = 1
+
+# --- letture ---
+[[rule]]
+class = "read"
+method = "GET"
+path = "/api/v2/monitor/**"
+
+[[rule]]
+class = "read"
+method = "GET"
+path = "/api/v2/cmdb/**"
+
+# Log: abilitalo solo se serve, i log possono contenere dati personali (utenti, URL).
+# [[rule]]
+# class = "read"
+# method = "GET"
+# path = "/api/v2/log/**"
+
+# --- scritture: nessuna finché il descrittore non è in stato "attiva" e il cliente non le ha autorizzate. ---
+# Esempio di come si aggiunge una scrittura stretta (un oggetto, campi chiusi), approvata sulla console di rapi open:
+# [[rule]]
+# class = "write"
+# method = "POST"
+# path = "/api/v2/cmdb/firewall/address"
+# body_allowed_keys = ["name", "subnet", "comment"]
+# body_required_keys = ["name", "subnet"]
+# note = "nuovo address object (host /32), su richiesta dell'operatore"
+
+# --- deny esplicite (vincono su tutto) ---
+# Backup e file di configurazione: contengono segreti cifrati (PSK, password) e restituiscono l'intera config.
+[[deny]]
+path = "/api/v2/monitor/system/config/**"
+note = "backup/restore della configurazione"
+
+[[deny]]
+path = "/api/v2/monitor/system/config-revision/**"
+
+# Utenze amministrative e API: niente lettura di admin, api-user, chiavi.
+[[deny]]
+path = "/api/v2/cmdb/system/admin/**"
+
+[[deny]]
+path = "/api/v2/cmdb/system/api-user/**"
+
+[[deny]]
+path = "/api/v2/monitor/system/api-user/**"
+
+# Certificati e chiavi locali (download), debug e firmware.
+[[deny]]
+path = "/api/v2/monitor/system/certificate/**"
+
+[[deny]]
+path = "/api/v2/monitor/system/debug/**"
+
+[[deny]]
+path = "/api/v2/monitor/system/firmware/**"

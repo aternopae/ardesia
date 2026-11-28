@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="t d">
+  <title id="t">Ardesia</title>
+  <desc id="d">Una tessera grigio ardesia con una riga di gesso leggermente storta e un punto dove il gesso si è fermato.</desc>
+  <defs>
+    <linearGradient id="slate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4a5560"/>
+      <stop offset="1" stop-color="#2f363d"/>
+    </linearGradient>
+    <filter id="chalk" x="-10%" y="-10%" width="120%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="7" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="3"/>
+    </filter>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="28" fill="url(#slate)"/>
+  <rect x="16" y="16" width="224" height="224" rx="28" fill="none" stroke="#5d6a75" stroke-width="2"/>
+  <path d="M58 150 C 92 140, 122 146, 150 136 S 186 128, 196 124" fill="none" stroke="#eef0ea"
+        stroke-width="9" stroke-linecap="round" filter="url(#chalk)" opacity="0.92"/>
+  <circle cx="212" cy="120" r="6" fill="#eef0ea" filter="url(#chalk)" opacity="0.85"/>
+</svg>
