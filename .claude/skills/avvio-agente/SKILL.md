@@ -17,11 +17,19 @@ Obiettivo: alla fine esiste `~/.claude/agente/` con i file dell'operatore (class
   generale, mai nello strato SHARED, mai nomi di terzi.
 - **Dati di clienti**: nessuno. Negli esempi di stile o di lavoro l'operatore toglie nomi, host, IP prima di incollare.
 - Se `~/.claude/agente/` esiste già: leggi cosa c'è, proponi solo le parti mancanti, non sovrascrivere.
+- **Provenienza**: nel frontmatter di ogni file generato scrivi `kit: ardesia <versione>` (`git describe --tags`, o il
+  commit corto se non c'è un tag) e la `versione:` del modello da cui nasce. Serve a proporre più avanti solo le
+  differenze tra i modelli di allora e quelli nuovi (`docs/versionamento.md`, §5).
 
 ## 0. Dove siamo
 Chiedi: che macchina è (portatile, server, VM nella rete di un cliente), chi altro può leggere questa home, quali
-clienti o perimetri tocca. Ne esce `postazione.md` (modello `agente-modello/postazione.md`). Su un portatile, ricorda
+clienti o perimetri tocca (clienti, azienda, personale: metodo, F), e che ruolo ha l'istanza: officina personale e
+sandbox (si prova qui, al gruppo sale solo ciò che è ripulito e approvato) o istanza del gruppo aggiornata da un
+repository comune. Ne esce `postazione.md` (modello `agente-modello/postazione.md`). Su un portatile, ricorda
 che a ogni sessione l'agente chiederà dove si trova l'operatore (metodo, sezione F).
+Copia anche `agente-modello/eccezioni-perimetro.md` in `~/.claude/agente/` (registro vuoto). Se sulla macchina c'è già
+materiale fuori dal perimetro appena scritto (copie, backup, residui), segnalalo ora: o diventa una riga autorizzata
+con scadenza, o si propone di toglierlo.
 
 ## 1. Chi è l'operatore (intervista)
 Al massimo sei domande, in due giri: ruolo e lavoro di tutti i giorni; domini in cui è forte e quelli in cui si sente
@@ -47,6 +55,22 @@ Quando l'operatore la incolla:
    lui dichiara, il resto in PRIVATE, ogni voce con la fonte;
 3. avvisa: due profili di due assistenti che concordano non sono conferme indipendenti (riflettono le stesse
    istruzioni); valgono come ipotesi, da verificare sul comportamento reale. Lui rilegge e toglie ciò che non vuole.
+4. **PRIVATE e fonti cifrate con age** (consigliato sempre). È un cassetto chiuso a chiave, non una cassaforte:
+   protegge dalla lettura casuale (un `grep` o un `cat` nella home, un altro agente che scorre i file) e dalle copie
+   che escono dalla macchina (backup, repository, archivi). Chi ha root trova la chiave dell'agente nella stessa home
+   e può aprirlo, ma deve volerlo: è un atto deliberato su file personali, che resta a carico di chi lo compie. Dillo
+   all'operatore così; se vuole una protezione anche da quello, il PRIVATE non sta su quella macchina. Se `age`
+   manca, chiedi all'operatore di installarlo.
+   - la chiave dell'agente: `age-keygen -o ~/.claude/agente/chiavi/<agente>.key` (600; la pubblica in `<agente>.pub`);
+     la chiave pubblica dell'operatore in `chiavi/<operatore>.pub` (la privata la genera e la tiene lui, altrove);
+   - `rapporto/destinatari.txt` con le due chiavi pubbliche; poi
+     `age -R rapporto/destinatari.txt -o rapporto/profilo-private.md.age` dal testo della parte PRIVATE, e lo stesso
+     per ogni file in `sources/` (`<file>.age`, sha256 del testo in chiaro in `sources/SHA256SUMS`);
+   - i file in chiaro si cancellano solo dopo la prova di decifratura (`age -d -i chiavi/<agente>.key ...`);
+   - in `profilo-operatore.md` resta lo strato SHARED e una riga che dice dov'è il PRIVATE;
+   - perché l'agente lo legga a ogni sessione: copia `agente-modello/load-private.sh` in `~/.claude/agente/` (eseguibile)
+     e proponi l'hook `SessionStart` in `~/.claude/settings.json` (testo nel commento dello script; mostra il file
+     prima e dopo). Il testo in chiaro va solo nel contesto della sessione, mai su disco.
 
 ## 3. Nome, genere, carattere dell'agente
 - Proponi due o tre caratteri diversi (brevi: nome, genere, 6-8 coppie di tratti, rapporto con l'operatore, lingua,
@@ -58,6 +82,10 @@ Quando l'operatore la incolla:
   caso l'agente propone e motiva).
 - Scrivi `identita.md` dal modello. Regola: il carattere si vede dal comportamento; niente dichiarazioni continue,
   niente biografie inventate, niente pretese di coscienza o di emozioni.
+- **Icona**: con il nome, l'agente sceglie un'emoji coerente con il carattere e la motiva in una riga (in `identita.md`,
+  accanto all'avatar). Se nel gruppo ci sono altri agenti, chiedi quali icone usano: due agenti con la stessa icona
+  non si distinguono a colpo d'occhio. Scrivi `~/.claude/agente/nome` e `~/.claude/agente/icona` (una riga ciascuno):
+  li legge `~/agents.sh` per la finestra tmux e il titolo del terminale (passo 7).
 
 ## 4. Avatar
 Un'immagine che identifica l'agente (nel terminale, nelle bozze, nei messaggi ai colleghi). Due strade:
@@ -89,7 +117,22 @@ del punteggio sono di partenza). Non inventare regole nuove: quelle mai provate 
    (solo i file che esistono).
 2. Proponi di aggiungere a `~/.claude/CLAUDE.md` la riga `@~/.claude/agente/README.md` (mostra il file prima e dopo).
    Se qualche script sovrascrive `~/.claude/CLAUDE.md`, l'import va in un livello che nessuno tocca.
-3. Consiglia di versionare `~/.claude/agente/` in un **repository privato** suo (mai pubblico: il profilo PRIVATE e le
+3. Postazione tmux: proponi di copiare `agente-modello/agents.sh` in `~/agents.sh` (eseguibile). Apre (o riprende) la
+   sessione `agents` con l'agente a sinistra, in `~/ops`, e una bash a destra in `~`; se sessione e agente ci sono già
+   si collega e basta, se l'agente è fermo lo rilancia nel suo pannello. La finestra porta icona e nome dell'agente,
+   riletti a ogni lancio. Prima `~/agents.sh --dry-run`, poi il lancio. Il lavoro sta in `~/ops`; il kit in
+   `~/ardesia` serve all'avvio e ai confronti tra versioni. Cartella di lavoro diversa: `AGENTS_DIR`.
+   Copia anche `agente-modello/SESSIONE.md` in `~/SESSIONE-AGENTE.md`: la guida per la persona (guarda, riavvia, ferma,
+   avvia), da leggere senza dover chiedere all'agente.
+   tmux di base: `agente-modello/tmux.conf` (mouse, copia negli appunti del PC anche via ssh con OSC 52, colori pieni,
+   storia lunga). Se `~/.tmux.conf` non c'è, lo copi lì; se c'è, lo copi in `~/.tmux-agente.conf` e proponi la riga
+   `source-file ~/.tmux-agente.conf` in fondo al suo. Mostra il file prima e dopo.
+4. **Urna dei suggerimenti**: copia `agente-modello/urna/` in `~/.claude/agente/urna/` e `agente-modello/urna.sh` in
+   `~/.claude/agente/` (eseguibile); proponi l'hook `SessionStart` accanto a `load-private.sh` (testo nel commento
+   dello script). È il canale con cui colleghi e altri agenti mandano file, lezioni e skill; l'agente le cataloga e
+   l'operatore decide (regole in `urna/README.md`). Indispensabile su un'istanza sandbox, che non riceve aggiornamenti
+   da un repository del gruppo. Di' all'operatore chi può depositare (chi ha accesso alla sua home).
+5. Consiglia di versionare `~/.claude/agente/` in un **repository privato** suo (mai pubblico: il profilo PRIVATE e le
    fonti sono personali). Il push lo fa lui.
 
 ## 8. Verifica

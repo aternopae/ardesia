@@ -1,0 +1,67 @@
+#!/bin/bash
+# vci: PowerCLI verso un vCenter, con la sessione aperta dall'operatore e riusata da Claude.
+#
+#   vci login              (solo l'operatore, da terminale) chiede utente e password con Get-Credential, si connette
+#                          e salva SOLO l'identificativo di sessione in ~/.rx/vci/<server>.session (0600)
+#   vci status             utente e versione del vCenter della sessione salvata (mai il segreto)
+#   vci run -c '<codice>'  esegue codice PowerCLI sulla sessione salvata
+#   vci run <file.ps1>     idem, da file
+#   vci logout             chiude la sessione sul vCenter e cancella il file
+#
+# Server: $VCI_SERVER (FQDN del vCenter, obbligatorio). Il nome deve risolvere (in WSL, se serve: /etc/hosts)
+# e il certificato deve validare con ~/.rx/vci/ca-bundle.pem (CA di sistema + VMCA del vCenter): niente
+# InvalidCertificateAction Ignore.
+# Tunnel: con $VCI_VIA=<master rxm> (es. un bastion) 'vci login' apre sulla master un inoltro
+# 127.0.0.1:$VCI_PORT (default 8443) -> <server>:443, risolto dal bastion; in /etc/hosts il server va su 127.0.0.1,
+# così il certificato si valida col nome vero. status/run controllano solo che il tunnel ascolti (exit 4 se no);
+# logout chiude anche l'inoltro. Il tunnel vive quanto la master.
+# Sola lettura: la garantisce il ruolo dell'account in vCenter, non questo script (vedi
+# clients/demo/integrations/vcenter.md). Le modifiche seguono le regole di sempre: mostrate e confermate.
+# Exit: 0 ok, 2 uso, 4 sessione assente o scaduta (chiedere all'operatore 'vci login'), altro = errore di PowerCLI.
+set -euo pipefail
+
+SERVER=${VCI_SERVER:-}
+[ -n "$SERVER" ] || { echo "vci: imposta VCI_SERVER (FQDN del vCenter)" >&2; exit 2; }
+VIA=${VCI_VIA:-}
+PORT=${VCI_PORT:-$([ -n "$VIA" ] && echo 8443 || echo 443)}
+D=$HOME/.rx/vci
+SES=$D/$SERVER.session
+RUNNER=$(dirname "$(readlink -f "$0")")/vci-runner.ps1
+export SSL_CERT_FILE=$D/ca-bundle.pem VCI_SERVER=$SERVER VCI_SES=$SES VCI_PORT=$PORT
+command -v pwsh >/dev/null || { echo "vci: pwsh assente" >&2; exit 2; }
+[ -r "$SSL_CERT_FILE" ] || { echo "vci: manca $SSL_CERT_FILE" >&2; exit 2; }
+
+pw() { pwsh -NoProfile -NoLogo -File "$RUNNER" "$@"; }
+
+# --- tunnel attraverso una master di rxm (solo con VCI_VIA) ---
+CP=$HOME/.rx/cm/$VIA
+tun_ok() { timeout 3 bash -c "</dev/tcp/127.0.0.1/$PORT" 2>/dev/null; }
+tun_need() {   # status/run: nessun ssh, solo il controllo
+  [ -z "$VIA" ] || tun_ok || { echo "vci: tunnel 127.0.0.1:$PORT via $VIA chiuso: 'vci login'" >&2; exit 4; }; }
+tun_up() {     # login (operatore)
+  [ -n "$VIA" ] || return 0
+  [ "$(getent hosts "$SERVER" | awk '{print $1; exit}')" = 127.0.0.1 ] ||
+    { echo "vci: in /etc/hosts serve '127.0.0.1 $SERVER'" >&2; exit 2; }
+  ssh -o ControlPath="$CP" -O check "$VIA" 2>/dev/null || { echo "vci: master $VIA chiusa: 'rxm open $VIA'" >&2; exit 4; }
+  tun_ok && return 0
+  ssh -o ControlPath="$CP" -O forward -L "127.0.0.1:$PORT:$SERVER:443" "$VIA" >/dev/null ||
+    { echo "vci: inoltro su $VIA rifiutato" >&2; exit 2; }
+  tun_ok || { echo "vci: tunnel aperto ma 127.0.0.1:$PORT non risponde" >&2; exit 2; }
+  echo "vci: tunnel 127.0.0.1:$PORT -> $SERVER:443 via $VIA"; }
+tun_down() {
+  [ -n "$VIA" ] && ssh -o ControlPath="$CP" -O cancel -L "127.0.0.1:$PORT:$SERVER:443" "$VIA" 2>/dev/null || true; }
+
+case "${1:-}" in
+  login)
+    [ -t 0 ] && [ -t 1 ] || { echo "vci: login solo da un terminale dell'operatore" >&2; exit 2; }
+    tun_up; umask 077; pw login ;;
+  status)  [ -s "$SES" ] || { echo "vci: nessuna sessione per $SERVER: 'vci login'" >&2; exit 4; }; tun_need; pw status ;;
+  logout)  [ -s "$SES" ] && { tun_ok || [ -z "$VIA" ]; } && pw logout || true; rm -f "$SES"; tun_down; echo "vci: sessione chiusa" ;;
+  run)
+    [ -s "$SES" ] || { echo "vci: nessuna sessione per $SERVER: 'vci login'" >&2; exit 4; }
+    tun_need; shift
+    if [ "${1:-}" = "-c" ] && [ -n "${2:-}" ]; then pw run -Code "$2"
+    elif [ -n "${1:-}" ] && [ -f "$1" ]; then pw run -File2 "$(readlink -f "$1")"
+    else echo "uso: vci run -c '<codice>' | vci run <file.ps1>" >&2; exit 2; fi ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

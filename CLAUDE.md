@@ -109,5 +109,7 @@ Regole di contribuzione (condiviso vs personale, rami, commit, skill) in @CONTRI
 dell'operatore: `~/.claude/CLAUDE.md`, mai in questo file.
 
 # Riferimenti
+- Versioni e rilasci del kit: `docs/versionamento.md` (impatto sul diff integrato, igiene con
+  `tools/tests/termini-vietati.sh`, tag annotato, decisione e pubblicazione dell'operatore).
 - Inventario: ~/.rx/inventory.tsv (host, bastion, ambiente, cliente)
 - Log dei comandi eseguiti: ~/.rx/rx.log; chiamate API: ~/.rx/api.log

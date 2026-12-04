@@ -24,6 +24,9 @@
       "Bash(*tools/rxm key revoke*)",
       "Bash(rapi open:*)",
       "Bash(*tools/rapi open*)",
+      "Bash(vci login:*)",
+      "Bash(*tools/vci login*)",
+      "Read(~/.rx/vci/*.session)",
       "Read(~/.rx/keys/**)",
       "Read(~/.rx/agents/**)",
       "Read(~/.rx/api/**)",
@@ -33,12 +36,14 @@
     "ask": [
       "Bash(rx:*)",
       "Bash(rapi read:*)",
-      "Bash(rapi send:*)"
+      "Bash(rapi send:*)",
+      "Bash(vci run:*)"
     ],
     "allow": [
       "Bash(rxm status:*)",
       "Bash(rapi status:*)",
-      "Bash(rapi policy:*)"
+      "Bash(rapi policy:*)",
+      "Bash(vci status:*)"
     ]
   }
 }

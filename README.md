@@ -59,5 +59,12 @@ Claude o una chiave API per Claude Code. Sui bastion: bash ≥ 4.2, `logger`, fa
   usale dopo aver preso confidenza con il resto.
 - Windows remoting: solo proposta.
 
+## Crediti
+- **Marco Guardigli** (github.com/mgua): idee per la configurazione di tmux della postazione (`mysetup`).
+- **Marco Guardigli e Klaudija Stefan**: idee e soluzioni raccolte dalle istanze di agenti che hanno costruito,
+  distribuite con licenza MIT e qui riscritte: icona dell'agente, decorazione della finestra tmux, parte PRIVATE del
+  profilo cifrata e caricata all'avvio, eccezioni di perimetro, guida della sessione per la persona.
+- **Klaudija Stefan**: l'attenta personalizzazione degli agenti, per conferire a ciascuno personalità e unicità.
+
 ## Licenza
 MIT (`LICENSE`).

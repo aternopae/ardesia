@@ -7,6 +7,10 @@ scope: operator
 # Postazione: <nome macchina>
 
 - **Operatore**: sede abituale <città>, fuso `<nome IANA, es. Europe/Rome>` (metodo, G). Time server di riferimento: <es. il controller di dominio, o ntp1.inrim.it ntp2.inrim.it ntp.inrim.it>.
+- **Ruolo di questa istanza**: <es. officina personale: strumento per il lavoro di tutti i giorni e sandbox per
+  skill, regole e metodo, che salgono al gruppo solo ripulite e con l'ok dell'operatore | istanza di produzione del
+  gruppo, aggiornata dal repository comune>
+- **Perimetri dell'operatore toccati da qui**: <clienti (quali) | azienda | personale> (metodo, F)
 - **Tipo**: <fissa | portatile>
 - **Dove**: <es. WSL sul mio portatile | VM nella rete del cliente X | server dell'azienda>
 - **Perimetro (cosa può conservare)**: <es. tutti i miei clienti | solo il cliente X, più classi product e operator>

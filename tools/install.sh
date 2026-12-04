@@ -5,7 +5,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$HOME/bin" "$HOME/.rx"
 chmod 700 "$HOME/.rx"
-for t in rx rxm rapi agents-tmux ora-check; do
+for t in rx rxm rapi vci agents-tmux ora-check; do
   ln -sfn "$here/$t" "$HOME/bin/$t" && echo "~/bin/$t -> $here/$t"
 done
 [[ -f "$HOME/.rx/inventory.tsv" ]] || printf '# host\tbastion\tambiente\tcliente      (separatore: TAB; righe con # ignorate)\n' > "$HOME/.rx/inventory.tsv"
