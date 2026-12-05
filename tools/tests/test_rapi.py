@@ -603,5 +603,35 @@ class T4NoLeak(unittest.TestCase):
         self.assertFalse([t[:200] for t in texts if TOKEN in t])
 
 
+class T5VaultFormats(unittest.TestCase):
+    """Parsing del chiaro del vault (v1 e v2), senza gpg: vault_lookup è una funzione pura."""
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("rapi_mod", RAPI)
+        spec = importlib.util.spec_from_loader("rapi_mod", loader)
+        cls.m = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.m)
+
+    def look(self, text, entry):
+        b = bytearray(text.encode())
+        return bytes(self.m.vault_lookup(b, len(b), entry)).decode()
+
+    def test_v1(self):
+        self.assertEqual(self.look("# nome\tutente\tpassword\napi-x\tu\ttok1\n", "api-x"), "tok1")
+
+    def test_v2_type_and_cr(self):
+        v2 = "# rx-vault 2\napi-x\tssh-password\tu\tno\napi-x\tapi-token\tu\ttok2\r\n"
+        self.assertEqual(self.look(v2, "api-x"), "tok2")
+
+    def test_v2_other_type_not_returned(self):
+        with self.assertRaises(self.m.Exit):
+            self.look("# rx-vault 2\nbast\tssh-password\tu\tpw\n", "bast")
+
+    def test_missing(self):
+        with self.assertRaises(self.m.Exit):
+            self.look("api-y\tu\ttok\n", "api-x")
+
+
 if __name__ == "__main__":
     unittest.main()

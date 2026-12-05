@@ -60,7 +60,7 @@ lettura da un bastion interno). Se il FortiGate ha un certificato firmato da una
 ```
 # ~/.rx/apis.tsv (TAB)
 demo-fgt	demo	https://10.99.0.1	bearer	8h	api-demo-fgt	direct	pin=AB:CD:...:EF
-# vault: rxm vault edit  ->  api-demo-fgt<TAB>claude-ro<TAB><token>
+# vault: rxm vault edit  ->  api-demo-fgt<TAB>api-token<TAB>claude-ro<TAB><token>
 ```
 Policy: `clients/demo/integrations/fgt.policy.toml` (sola lettura di monitor e cmdb; deny su backup, admin,
 api-user, certificati, debug, firmware). Prova a secco senza sessione:

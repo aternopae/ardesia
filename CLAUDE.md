@@ -48,8 +48,11 @@ L'operatore indica gli host per FQDN: cliente e modalità di accesso si ricavano
 - Sorgenti in `tools/` (`rx`, `rxm`, `rapi`, installazione: `tools/README.md`); script da bastion in `bastion/`.
   Sessioni master: `rxm` (lista `~/.rx/masters.tsv`, socket `~/.rx/cm/`). Claude usa solo `rxm status`;
   `rxm open/close/vault/gen-ssh/key` li lancia l'operatore (il vault GPG non va mai letto né decifrato). Se `rx` esce
-  con codice 4 (master chiusa): fermati e chiedi `rxm open <nome>`. Gli sblocchi specifici del cliente (es.
-  passphrase della chiave di `hop`) li fa l'operatore.
+  con codice 4 (master chiusa): fermati e chiedi `rxm open <nome>`. Codice 11 o stato `?`/`unknown` in `rxm status`:
+  il socket c'è ma questo processo non lo raggiunge (sandbox dell'agente); non è chiusa: rilancia con permessi
+  elevati, non chiedere `rxm open`, e non "correggere" i permessi di `/etc/ssh` che la sandbox mostra sbagliati. Per
+  leggere lo stato: `rxm status --json` (`capabilities`, `reason_code`, `next_action`; le azioni `ask_operator` le fa
+  l'operatore). Gli sblocchi specifici del cliente (es. passphrase della chiave di `hop`) li fa l'operatore.
 - L'accesso dipende da dove si trova l'operatore: ogni `ACCESS.md` elenca i percorsi di rete (VPN, LAN) e cosa
   raggiungono. Se un bastion o un apparato non risponde (timeout), non riprovare: chiedi all'operatore da quale
   percorso sta lavorando e indicagli il prerequisito mancante. Ogni percorso deve portare ad accesso CLI per Claude

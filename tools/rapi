@@ -60,6 +60,7 @@ MAX_RESP = 2 << 20          # risposta restituita senza --out
 MAX_RESP_OUT = 64 << 20     # risposta con --out
 MAX_MSG = 4 << 20           # richiesta sul socket
 MAX_VAULT = 1 << 20
+VAULT_V2_HEADER = b"# rx-vault 2"
 MAX_NOTE = 2000
 APPROVE_MAX = 540           # sotto il timeout del client (600 s)
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
@@ -398,6 +399,37 @@ def zero(buf):
     buf[:] = bytes(len(buf))
 
 
+def vault_lookup(buf, n, entry):
+    """Token della voce nel chiaro buf[:n] (v1 o v2). Copia nuova (bytearray): il chiamante la azzera."""
+    key, start = entry.encode(), 0
+    # v2 (prima riga '# rx-vault 2'): voce<TAB>tipo<TAB>utente<TAB>segreto, si cerca il tipo api-token;
+    # v1: voce<TAB>utente<TAB>token. Formato completo: tools/rxvault.sh.
+    v2 = bytes(buf[:len(VAULT_V2_HEADER) + 1]) in (VAULT_V2_HEADER + b"\n", VAULT_V2_HEADER + b"\r")
+    while start < n:
+        end = buf.find(b"\n", start, n)
+        end = n if end < 0 else end
+        if buf[start:start + 1] == b"#":
+            start = end + 1
+            continue
+        t1 = buf.find(b"\t", start, end)
+        match = t1 > 0 and buf[start:t1] == key
+        if match and v2:                       # salta la colonna del tipo, che deve essere api-token
+            tt = buf.find(b"\t", t1 + 1, end)
+            match = tt > 0 and buf[t1 + 1:tt] == b"api-token"
+            t1 = tt
+        if match:
+            t2 = buf.find(b"\t", t1 + 1, end)
+            if t2 < 0:
+                raise Exit(2, f"voce {entry}: manca la colonna del token (voce<TAB>utente<TAB>token)")
+            t3 = buf.find(b"\t", t2 + 1, end)
+            e = end if t3 < 0 else t3
+            if e > t2 + 1 and buf[e - 1] == 13:
+                e -= 1
+            return bytearray(buf[t2 + 1:e])
+        start = end + 1
+    raise Exit(2, f"voce {entry} assente nel vault")
+
+
 def secret_from_vault(entry):
     if not VAULT.is_file():
         raise Exit(2, f"vault assente: {VAULT}")
@@ -415,22 +447,7 @@ def secret_from_vault(entry):
             raise Exit(2, "decifratura del vault fallita")
         if too_big:
             raise Exit(2, "vault oltre 1 MiB")
-        key, start = entry.encode(), 0
-        while start < n:
-            end = buf.find(b"\n", start, n)
-            end = n if end < 0 else end
-            t1 = buf.find(b"\t", start, end)
-            if t1 > 0 and buf[start:t1] == key:
-                t2 = buf.find(b"\t", t1 + 1, end)
-                if t2 < 0:
-                    raise Exit(2, f"voce {entry}: manca la colonna del token (voce<TAB>utente<TAB>token)")
-                t3 = buf.find(b"\t", t2 + 1, end)
-                e = end if t3 < 0 else t3
-                if e > t2 + 1 and buf[e - 1] == 13:
-                    e -= 1
-                return bytearray(buf[t2 + 1:e])
-            start = end + 1
-        raise Exit(2, f"voce {entry} assente nel vault")
+        return vault_lookup(buf, n, entry)
     finally:
         view.release()
         zero(buf)

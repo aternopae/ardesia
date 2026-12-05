@@ -75,7 +75,7 @@ deve uscire con codice ≠ 0.
 
 ### 3.1 Ciclo di vita
 1. `rapi open <nome>` legge `~/.rx/apis.tsv` (nome, base URL, schema di auth, TTL, voce del vault, rete).
-2. Decifra il vault con pinentry o lettura della passphrase **sul terminale dell'operatore**, prende **solo** la voce `api-<cliente>-<nome>` e scarta subito il resto del testo decifrato.
+2. Decifra il vault con pinentry o lettura della passphrase **sul terminale dell'operatore**, prende **solo** la voce `api-<cliente>-<nome>` (nel vault v2 quella di tipo `api-token`, `tools/rxvault.md`) e scarta subito il resto del testo decifrato.
 3. Il segreto resta solo in memoria nel processo.
 4. Allo scadere del TTL, a `rapi close`, a SIGHUP, SIGTERM o SIGINT: se previsto fa il logout (schema 2), sovrascrive i buffer che può sovrascrivere, rimuove il socket ed esce.
 

@@ -1,7 +1,8 @@
 #!/bin/bash
 # vci: PowerCLI verso un vCenter, con la sessione aperta dall'operatore e riusata da Claude.
 #
-#   vci login              (solo l'operatore, da terminale) chiede utente e password con Get-Credential, si connette
+#   vci login              (solo l'operatore, da terminale) credenziali dal vault (voce vcenter-<nome corto>, tipo
+#                          vcenter, o $VCI_VAULT_ENTRY; tools/rxvault.md), altrimenti Get-Credential; si connette
 #                          e salva SOLO l'identificativo di sessione in ~/.rx/vci/<server>.session (0600)
 #   vci status             utente e versione del vCenter della sessione salvata (mai il segreto)
 #   vci run -c '<codice>'  esegue codice PowerCLI sulla sessione salvata
@@ -17,6 +18,7 @@
 # logout chiude anche l'inoltro. Il tunnel vive quanto la master.
 # Sola lettura: la garantisce il ruolo dell'account in vCenter, non questo script (vedi
 # clients/demo/integrations/vcenter.md). Le modifiche seguono le regole di sempre: mostrate e confermate.
+# Log: una riga TSV per comando in ~/.rx/vci.log (data, server[/via], vci, sottocomando, codice o file con sha256).
 # Exit: 0 ok, 2 uso, 4 sessione assente o scaduta (chiedere all'operatore 'vci login'), altro = errore di PowerCLI.
 set -euo pipefail
 
@@ -32,6 +34,9 @@ command -v pwsh >/dev/null || { echo "vci: pwsh assente" >&2; exit 2; }
 [ -r "$SSL_CERT_FILE" ] || { echo "vci: manca $SSL_CERT_FILE" >&2; exit 2; }
 
 pw() { pwsh -NoProfile -NoLogo -File "$RUNNER" "$@"; }
+vcilog() {      # come rx.log: data ISO, dove, strumento, cosa; codice su una riga, file con impronta
+  local what="$*"; what=${what//$'\n'/ ⏎ }; what=${what//$'\t'/ }
+  ( umask 077; printf '%s\t%s%s\tvci\t%s\n' "$(date -Is)" "$SERVER" "${VIA:+/$VIA}" "$what" >> "$HOME/.rx/vci.log" ) || true; }
 
 # --- tunnel attraverso una master di rxm (solo con VCI_VIA) ---
 CP=$HOME/.rx/cm/$VIA
@@ -54,14 +59,25 @@ tun_down() {
 case "${1:-}" in
   login)
     [ -t 0 ] && [ -t 1 ] || { echo "vci: login solo da un terminale dell'operatore" >&2; exit 2; }
-    tun_up; umask 077; pw login ;;
+    vcilog login; tun_up; umask 077
+    ENTRY=${VCI_VAULT_ENTRY:-vcenter-${SERVER%%.*}}
+    cred=""
+    if [ -f "${RX_VAULT:-$HOME/.rx/vault.gpg}" ] && [ -r "$(dirname "$(readlink -f "$0")")/rxvault.sh" ]; then
+      . "$(dirname "$(readlink -f "$0")")/rxvault.sh"
+      echo "vci: credenziali dal vault (voce $ENTRY, tipo vcenter); senza voce: Get-Credential" >&2
+      plain=$(rxv_decrypt "${RX_VAULT:-$HOME/.rx/vault.gpg}") || { echo "vci: decifratura del vault fallita" >&2; exit 2; }
+      cred=$(rxv_get "$plain" vcenter "$ENTRY"); unset plain
+    fi
+    if [ -n "$cred" ]; then   # utente e password su stdin del runner (pipe), mai argv o ambiente
+      printf '%s\n%s\n' "${cred%%$'\t'*}" "${cred#*$'\t'}" | VCI_CRED_STDIN=1 pw login; unset cred
+    else pw login; fi ;;
   status)  [ -s "$SES" ] || { echo "vci: nessuna sessione per $SERVER: 'vci login'" >&2; exit 4; }; tun_need; pw status ;;
-  logout)  [ -s "$SES" ] && { tun_ok || [ -z "$VIA" ]; } && pw logout || true; rm -f "$SES"; tun_down; echo "vci: sessione chiusa" ;;
+  logout)  vcilog logout; [ -s "$SES" ] && { tun_ok || [ -z "$VIA" ]; } && pw logout || true; rm -f "$SES"; tun_down; echo "vci: sessione chiusa" ;;
   run)
     [ -s "$SES" ] || { echo "vci: nessuna sessione per $SERVER: 'vci login'" >&2; exit 4; }
     tun_need; shift
-    if [ "${1:-}" = "-c" ] && [ -n "${2:-}" ]; then pw run -Code "$2"
-    elif [ -n "${1:-}" ] && [ -f "$1" ]; then pw run -File2 "$(readlink -f "$1")"
+    if [ "${1:-}" = "-c" ] && [ -n "${2:-}" ]; then vcilog run -c "$2"; pw run -Code "$2"
+    elif [ -n "${1:-}" ] && [ -f "$1" ]; then vcilog run "$(readlink -f "$1")" "sha256:$(sha256sum < "$1" | cut -c1-12)"; pw run -File2 "$(readlink -f "$1")"
     else echo "uso: vci run -c '<codice>' | vci run <file.ps1>" >&2; exit 2; fi ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

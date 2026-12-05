@@ -21,6 +21,8 @@
 #   hop, proxy. Proxy = ssh diretto al target attraverso la master del bastion, firmato dall'agent keychain del
 #   bastion inoltrato (rxm proxy), host key da ~/.rx/known_hosts.<master> (rxm hostkeys, registrate da sole se
 #   mancano), logger di audit sul bastion come hop, master per target 10 minuti.
+# Exit propri: 2 uso, 3 host o via non validi, 4 master chiusa (chiedere 'rxm open' all'operatore), 11 socket della
+#   master non raggiungibile da questo processo (sandbox dell'agente: escalation, non 'rxm open'); altri: tools/README.md.
 set -euo pipefail
 RXDIR="$HOME/.rx"
 INV="${RX_INVENTORY:-$RXDIR/inventory.tsv}"   # host<TAB>bastion<TAB>ambiente
@@ -50,9 +52,15 @@ resolve_host() {   # imposta host e bastion
 check_master() {   # imposta target e master; master rxm chiusa: fermati subito, senza tentativi (lockout)
   case "$bastion" in -|-net) target="$host" ;; *) target="${bastion#=}" ;; esac
   master=$(awk -F'\t' -v t="$target" '!/^#/ && ($1==t || $2==t) {print $1; exit}' "${RX_MASTERS:-$RXDIR/masters.tsv}" 2>/dev/null || true)
-  if [[ -n "$master" ]] && ! ssh -o ControlPath="$CMDIR/$master" -O check "$master" >/dev/null 2>&1; then
-    fail "master '$master' ($target) chiusa: l'utente deve lanciare 'rxm open $master'" 4
-  fi
+  [[ -n "$master" ]] || return 0
+  local err; err=$(ssh -o ControlPath="$CMDIR/$master" -O check "$master" 2>&1 >/dev/null) && return 0
+  # chiusa solo se lo dice ssh (socket assente o morto); altrimenti, con il socket presente, è la sandbox dell'agente
+  # (connect negato, o ssh che non parte: "Bad owner or permissions" su ssh_config) e la master può essere aperta
+  case "$err" in *"No such file or directory"*|*"Connection refused"*) ;; *)
+    [[ -e "$CMDIR/$master" ]] &&
+      fail "socket della master '$master' non raggiungibile da questo processo (sandbox?): NON è detto che sia chiusa. Rilancia con permessi elevati (escalation), non chiedere 'rxm open'. ssh: ${err%%$'\r'*}" 11 ;;
+  esac
+  fail "master '$master' ($target) chiusa: l'utente deve lanciare 'rxm open $master'" 4
 }
 
 choose_via() {   # imposta use_proxy, sock, khf per gli host dietro hop (RX_VIA)
@@ -249,7 +257,7 @@ s=\$(sha256sum \"\$t\" | cut -d' ' -f1); [ \"\$s\" = $lsum ] || { echo \"RXSHA \
 bk=-
 if [ -e \"\$p\" ]; then bk=\"\$p.rxbak-\$(date +%Y%m%d%H%M%S)\"; cp -p \"\$p\" \"\$bk\"
   chown --reference=\"\$p\" \"\$t\"; chmod --reference=\"\$p\" \"\$t\"
-else chown root:root \"\$t\"; chmod 0644 \"\$t\"; fi
+else if [ \"\$(id -u)\" -eq 0 ]; then chown root:root \"\$t\"; fi; chmod 0644 \"\$t\"; fi
 ${owner:+chown '$owner' \"\$t\"}
 ${mode:+chmod '$mode' \"\$t\"}
 mv -f \"\$t\" \"\$p\"; trap - EXIT

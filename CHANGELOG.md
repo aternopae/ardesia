@@ -1,6 +1,48 @@
 # Changelog del kit
 
-Versioni e regole: `docs/versionamento.md`. Prima versione numerata: 0.1.0; prima, consegne senza numero (in fondo).
+Versioni e regole: `docs/versionamento.md`. Cosa è in gestazione: `ROADMAP.md`. Prima versione numerata: 0.1.0; prima, consegne senza numero (in fondo).
+
+## 0.2.0 (2026-12-05)
+### Migrazioni, prima di tutto
+- **Vault v2** (`tools/rxvault.md`, sezione "Aggiornamento dalla 0.1.x"). Formato nuovo, tipizzato:
+  `voce<TAB>tipo<TAB>utente<TAB>segreto` con intestazione `# rx-vault 2`; tipi `ssh-password`, `api-token`, `vcenter`,
+  `ssh-key-passphrase`. Gli strumenti leggono ancora il v1: dopo l'aggiornamento tutto funziona come prima, e la
+  migrazione (`rxm vault check`, poi `rxm vault migrate`) si fa quando si vuole, con la stessa passphrase, il v1
+  archiviato e il rollback scritto. Si scrive solo v2. Provata su un'istanza il 2026-12-05: 24 voci su 24, 6 domande
+  sul tipo, una voce con nome diverso dalla master trovata dal `check`.
+- `rx`: nuovo codice di uscita **11**, socket della master non raggiungibile da questo processo (sandbox
+  dell'agente). Prima lo stesso caso usciva con 4 (master chiusa) e portava a chiedere `rxm open` invano.
+### Strumenti
+- `tools/rxvault.sh` (nuovo): funzioni comuni del vault, incluse da `rxm` e `vci`; `rapi` ha la sua lettura dei due
+  formati. Il chiaro solo in variabili e pipe; scrittura in `vault.gpg.new`, rilettura e confronto, poi al posto del
+  vault, il precedente in `vault.gpg.prev`.
+- `rxm vault`: `edit` con **una** passphrase per sessione, editor riaperto sulle righe sbagliate (mai i segreti a
+  video), niente riscrittura se non cambia niente; `check` (formato, voci senza segreti, confronto con `masters.tsv`,
+  `apis.tsv` e chiavi); `migrate`; `keys list|protect|unprotect`: passphrase casuale e mai mostrata sulle chiavi di
+  `~/.rx/keys/`, registrata nel vault e usata da `rxm open` da sé. Facoltativo e guidato.
+- `vci login` prende la credenziale dal vault (voce `vcenter-<nome corto>`, o `VCI_VAULT_ENTRY`) e la passa al runner
+  su una pipe; senza voce, Get-Credential come prima. Una riga per comando in `~/.rx/vci.log` (codice su una riga, file
+  con sha256).
+- `rxm status` riscritto: raggruppato per cliente e tipo dal catalogo facoltativo `~/.rx/catalog.tsv` (colonna
+  `accesso`: `rxm` o `manuale[:motivo]`), filtri `-c`/`-t`, `-v`, colonna RX ("si può usare rx?"); **`--json`** per gli
+  agenti con `schema_version`, `capabilities` (exec, get, put), `reason_code`, `next_action`, `agent_can_activate`
+  sempre `false` (contratto in `tools/README.md`). Nessuna connessione nuova.
+- Stato "chiusa" solo quando ssh dice che il socket è assente o morto; ogni altro errore con il socket presente è
+  `unknown` / `SOCKET_NOT_REACHABLE` / `rerun_with_escalation`. Nato da una prova con un modello meno capace in una
+  sandbox (2026-12-03, ripetuta il 2026-12-05): lì ssh si ferma su "Bad owner or permissions" dei file di `/etc/ssh`
+  e la master aperta risultava chiusa. Prima e dopo la correzione, stesso prompt: prima chiedeva `rxm open`, dopo
+  l'escalation. Stesso criterio per il proxy (`stale` solo se morto).
+- `rx put`: `chown root:root` solo se il comando gira come root.
+### Test
+- `tools/tests/test_rxm_status.sh` (ssh e ssh-add finti, 23 casi), `tools/tests/test_vault.sh` (vault finto con HOME e
+  GNUPGHOME temporanee, 40 casi, lo lancia l'operatore), `tools/tests/prova-interattiva-vault.sh` (shell di prova per i
+  comandi interattivi), `test_rapi.py` con i due formati del vault.
+### Documenti
+- `README.md` riscritto. `tools/rxvault.md` (nuovo). `tools/README.md`: contratto di `rxm status --json`, vault v2,
+  catalogo. `CLAUDE.md`: codice 11 e lettura dello stato. `PRIMI-PASSI.md`, `docs/04-fortigate-rest.md`: righe del
+  vault nel formato v2. `ROADMAP.md` (nuovo): cosa è in gestazione, accanto a questo file.
+  `rxm proxy up` lo attiva l'operatore (prima `tools/README.md` diceva che poteva lanciarlo anche l'agente, in
+  contrasto con lo status).
 
 ## 0.1.1 (2026-12-05)
 ### Sicurezza

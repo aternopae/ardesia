@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # rxm: sessioni master ssh (ControlMaster) verso bastion e apparati in routing diretto.
-#   rxm status [nome|cliente|all]       stato delle master (sola lettura)
+#   rxm status [-v] [--json] [-t tipo] [-c cliente] [nome|cliente|all]
+#                                       stato delle master per cliente e tipo (sola lettura, nessuna connessione nuova);
+#                                       -t/-c filtrano, -v aggiunge descrizione, hostname, riservatezza e accesso da
+#                                       ~/.rx/catalog.tsv; --json per gli agenti (schema in tools/README.md)
 #   rxm open   [nome|cliente|all]       apre le master chiuse (solo da terminale): chiave del cliente (auth=key),
 #                                       chiave propria della master (auth=key:<file>:<utente>, passphrase a terminale)
 #                                       o password dal vault (auth=password, passphrase del vault UNA volta)
@@ -14,7 +17,9 @@
 #   rxm hostkeys [--force] <fqdn>...    legge sul target via hop le host key (tutti i tipi) e le registra in
 #                                       ~/.rx/known_hosts.<master>; chiave cambiata: si ferma (rc 5), --force da terminale
 #   rxm gen-ssh                         genera ~/.ssh/rx_masters.conf dalla lista master
-#   rxm vault init|edit                 crea/modifica il vault (~/.rx/vault.gpg, GPG simmetrico, nessuna cache)
+#   rxm vault init|edit|check|migrate   vault ~/.rx/vault.gpg (GPG simmetrico, nessuna cache; formato v2 tipizzato,
+#                                       in rxvault.sh): edit con UNA passphrase, check senza segreti a video, migrate v1->v2
+#   rxm vault keys [list|protect <f>|unprotect <f>]  passphrase casuale sulle chiavi di ~/.rx/keys, custodita nel vault
 # Lista master: ~/.rx/masters.tsv   nome<TAB>ip<TAB>profilo<TAB>ttl<TAB>cliente[<TAB>auth[<TAB>via]]
 #               auth: password (default) | key (chiave del cliente) | key:<file>:<utente> = chiave ~/.rx/keys/<file>
 #               (data da altri, es. account applicativo su un target dietro via; l'installa l'operatore, 600) e
@@ -24,7 +29,7 @@
 #               Con via la colonna auth va scritta esplicitamente (i TAB vuoti consecutivi non si distinguono).
 # Chiavi:       ~/.rx/keys.tsv      cliente<TAB>from<TAB>opzioni[<TAB>utente]   (utente sul bastion, default $USER)
 #               es. demo  10.99.0.0/24  restrict,port-forwarding,pty
-# Vault (in chiaro solo in RAM):    nome<TAB>utente<TAB>password   (solo per le master auth=password)
+# Vault (in chiaro solo in RAM): v2 voce<TAB>tipo<TAB>utente<TAB>segreto (v1 nome<TAB>utente<TAB>password, ancora letto)
 # La password arriva a ssh tramite SSH_ASKPASS che legge da una FIFO: mai in argv, env o su disco.
 # La chiave del cliente la usa solo rxm (mai in ~/.ssh/config): rx riusa la master, non apre sessioni da solo.
 # La passphrase della chiave di hop sui bastion resta manuale (fuori da rxm).
@@ -35,6 +40,7 @@ KEYCONF="${RX_KEYCONF:-$RXDIR/keys.tsv}"
 KEYDIR="$RXDIR/keys"
 AGDIR="${RX_AGENTS:-$RXDIR/agents}"
 INVENTORY="${RX_INVENTORY:-$RXDIR/inventory.tsv}"
+CATALOG="${RX_CATALOG:-$RXDIR/catalog.tsv}"   # facoltativo, formato in catalog_field
 RXLOG="$RXDIR/rx.log"
 VAULT="${RX_VAULT:-$RXDIR/vault.gpg}"
 CMDIR="$RXDIR/cm"
@@ -105,23 +111,141 @@ master_row() {
   awk -F'\t' -v OFS='\t' '{if ($6=="") $6="password"; if ($7=="") $7="-"; print $1,$2,$3,$4,$5,$6,$7}' <<<"$rows"
 }
 
-cmd_status() {
-  local rows; rows=$(select_masters "${1:-all}")
-  [[ -n "$rows" ]] || die "nessuna master per '${1:-all}'"
-  printf '%-18s %-16s %-6s %-6s %-8s %-6s %-11s %s\n' NOME IP CLIENTE TTL AUTH STATO "APERTA DA" PROXY
-  while IFS=$'\t' read -r name ip prof ttl client auth via _; do
-    local st="chiusa" since="-" px="-"
-    if is_open "$name"; then
-      st="aperta"
-      [[ -f "$CMDIR/$name.opened" ]] && since=$(date -d "@$(cat "$CMDIR/$name.opened")" '+%d/%m %H:%M')
+# Catalogo (facoltativo): nome<TAB>tipo<TAB>hostname<TAB>riservatezza<TAB>descrizione[<TAB>accesso]
+# nome = per noi, hostname = reale ('-' se non letto), accesso = rxm (default) | manuale[:<motivo>] (es. solo da un
+# desktop remoto: rxm e rx non vanno usati). Le master senza voce: tipo "?".
+catalog_field() {   # nome campo(2=tipo 3=hostname 4=riservatezza 5=descrizione 6=accesso)
+  [[ -f "$CATALOG" ]] || return 0
+  awk -F'\t' -v n="$1" -v c="$2" '!/^#/ && $1==n {print $c; exit}' "$CATALOG"
+}
+
+# Stato della master visto da QUESTO processo: open | closed | unknown. unknown = il socket c'è ma il connect è negato
+# (EPERM/EACCES): tipico di una sandbox dell'agente (Codex read-only). Non vuol dire chiusa: serve l'escalation.
+master_state() {
+  local err rc=0
+  err=$(ssh -o ControlPath="$CMDIR/$1" -O check "$1" 2>&1 >/dev/null) || rc=$?
+  (( rc == 0 )) && { echo open; return 0; }
+  # chiusa solo se lo dice ssh (socket assente o morto); ogni altro errore (connect negato, ssh che nella sandbox non
+  # parte: "Bad owner or permissions" su ssh_config, 2026-12-05) con il socket presente vuol dire "non la vedo da qui"
+  case "$err" in *"No such file or directory"*|*"Connection refused"*) echo closed; return 0 ;; esac
+  [[ -e "$CMDIR/$1" ]] && echo unknown || echo closed
+}
+
+# la master serve a rx? riga in inventario per nome (routing diretto), per bastion (hop) o '=IP' (bastion stesso)
+in_inventory() {
+  [[ -f "$INVENTORY" ]] && awk -F'\t' -v n="$1" -v ip="$2" '!/^#/ && ($1==n || $2==ip || $2=="="ip) {f=1; exit} END{exit !f}' "$INVENTORY"
+}
+
+STATUS_USAGE="uso: rxm status [-v] [--json] [-t tipo] [-c cliente] [nome|cliente|all]"
+# Uno record per master (TAB): cliente tipo nome ip ttl auth stato aperta_da via stato_via proxy accesso inventario
+#   exec get put motivo azione. Le tre capacità: ready | blocked. motivo/azione: codici stabili (tools/README.md).
+status_records() {
+  local rows="$1" typ name ip prof ttl client auth via
+  while IFS=$'\t' read -r typ name ip prof ttl client auth via _; do
+    local st since="" vst="-" px="not_applicable" acc inv=yes ex=blocked ge=blocked pu=blocked why act
+    st=$(master_state "$name")
+    [[ "$st" == open && -f "$CMDIR/$name.opened" ]] && since=$(date -u -d "@$(cat "$CMDIR/$name.opened")" '+%Y-%m-%dT%H:%MZ')
+    [[ -n "${via:-}" ]] && vst=$(master_state "$via")
+    if [[ -z "${via:-}" ]] && is_hop_bastion "$ip"; then
+      px=$( [[ "$st" == open ]] && proxy_state "$name" || echo "-" )
     fi
-    if [[ -n "${via:-}" ]]; then px="via $via"
-    elif is_hop_bastion "$ip"; then px=$(proxy_state "$name"); fi
-    printf '%-18s %-16s %-6s %-6s %-8s %-6s %-11s %s\n' "$name" "$ip" "$client" "$ttl" "${auth:-password}" "$st" "$since" "$px"
+    acc=$(catalog_field "$name" 6); acc="${acc:-rxm}"
+    in_inventory "$name" "$ip" || inv=no
+    local a="${auth:-password}"; [[ "$a" == key:* ]] && a="key:${a##*:}"   # key:<file>:<utente> → key:<utente>
+    if [[ "$acc" == manuale* ]]; then why=MANUAL_ONLY; act="operator_manual_access"
+    elif [[ "$st" == unknown ]]; then why=SOCKET_NOT_REACHABLE; act="rerun_with_escalation"
+    elif [[ "$st" == closed && -n "${via:-}" && "$vst" != open ]]; then why=VIA_CLOSED; act="ask_operator:rxm open $via, poi rxm open $name"
+    elif [[ "$st" == closed ]]; then why=MASTER_CLOSED; act="ask_operator:rxm open $name"
+    elif [[ "$inv" == no ]]; then why=NO_INVENTORY_ROW; act="ask_operator:riga in $INVENTORY"
+    else
+      ex=ready; ge=ready; why=OK; act=none
+      case "$px" in
+        not_applicable|on) pu=ready ;;
+        unknown) why=PROXY_NOT_REACHABLE; act="put:rerun_with_escalation" ;;
+        *) why=PUT_NEEDS_PROXY; act="put:ask_operator:rxm proxy up $name" ;;
+      esac
+    fi
+    printf '%s\t' "$client" "$typ" "$name" "$ip" "$ttl" "$a" "$st" "${since:--}" "${via:--}" "$vst" "$px" "$acc" "$inv" \
+      "$ex" "$ge" "$pu" "$why"; printf '%s\n' "$act"
   done <<<"$rows"
-  echo "(TTL = ControlPersist: la master si chiude dopo TTL senza connessioni attive)"
-  echo "(PROXY: on | off | locked = keychain non sbloccato | stale = socket morto, rifare 'rxm proxy up'"
-  echo "        | via <master> = aperta con ProxyJump attraverso quella master)"
+}
+
+status_json() {   # dai record a JSON (schema_version 1)
+  jq -R -s --arg now "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+    def n: if . == "-" then null else . end;
+    {schema_version: 1, generated_at: $now, tool: "rxm status",
+     note: "stato visto da questo processo; nessuna connessione aperta; agent_can_activate e sempre false",
+     masters: [split("\n")[] | select(length > 0) | split("\t") | {
+       customer: .[0], type: .[1], name: .[2], address: .[3], ttl: .[4], auth: .[5],
+       master_state: .[6], opened_at: (.[7]|n), via: (.[8]|n), via_state: (.[9]|n), proxy: (.[10]|n),
+       access: .[11], in_inventory: (.[12] == "yes"),
+       capabilities: {exec: .[13], get: .[14], put: .[15]},
+       reason_code: .[16], next_action: .[17], agent_can_activate: false }]}'
+}
+
+cmd_status() {
+  local verbose=0 json=0 ftype="" fclient=""
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      -v) verbose=1; shift ;;
+      --json) json=1; shift ;;
+      -t) [[ -n "${2:-}" ]] || die "$STATUS_USAGE"; ftype="$2"; shift 2 ;;
+      -c) [[ -n "${2:-}" ]] || die "$STATUS_USAGE"; fclient="$2"; shift 2 ;;
+      *)  die "opzione sconosciuta: $1 ($STATUS_USAGE)" ;;
+    esac
+  done
+  local rows; rows=$(select_masters "${fclient:-${1:-all}}")
+  [[ -n "$rows" ]] || die "nessuna master per '${fclient:-${1:-all}}'"
+  # ordinamento: cliente, tipo (dal catalogo), nome; il tipo diventa una colonna in testa per il sort
+  rows=$(while IFS=$'\t' read -r name rest; do
+           t=$(catalog_field "$name" 2); printf '%s\t%s\t%s\n' "${t:-?}" "$name" "$rest"
+         done <<<"$rows" | awk -F'\t' -v t="$ftype" 't=="" || $1==t' | sort -t$'\t' -k6,6 -k1,1 -k2,2)
+  [[ -n "$rows" ]] || die "nessuna master di tipo '$ftype'${fclient:+ per '$fclient'} (tipi: $(cut -f2 "$CATALOG" 2>/dev/null | grep -v '^tipo$' | sort -u | tr '\n' ' '))"
+  local recs; recs=$(status_records "$rows")
+  if (( json )); then status_json <<<"$recs"; return 0; fi
+  if grep -qP '^([^\t]*\t){6}unknown\t' <<<"$recs"; then
+    echo "ATTENZIONE: socket presenti ma non raggiungibili da questo processo (stato '?'): probabile sandbox"
+    echo "dell'agente. Non sono master chiuse: rilancia fuori dalla sandbox (escalation), non chiedere 'rxm open'."
+  fi
+  local cur="" client typ name ip ttl a st since via vst px acc inv ex ge pu why act
+  while IFS=$'\t' read -r client typ name ip ttl a st since via vst px acc inv ex ge pu why act; do
+    if [[ "$client" != "$cur" ]]; then
+      cur="$client"; echo
+      echo "== ${client^^}"
+      printf '  %-18s %-10s %-16s %-6s %-9s %-7s %-11s %-20s %s\n' NOME TIPO IP TTL AUTH STATO "APERTA DA" PROXY "RX"
+    fi
+    local sts=chiusa sin="-" pxs="-" rxs
+    case "$st" in open) sts=aperta ;; unknown) sts="?" ;; esac
+    [[ "$since" != - ]] && sin=$(date -d "$since" '+%d/%m %H:%M' 2>/dev/null || echo "$since")
+    [[ "$via" != - ]] && pxs="via $via"
+    [[ "$px" != not_applicable && "$px" != - ]] && pxs="$px"
+    case "$why" in
+      OK) rxs="sì" ;;
+      PUT_NEEDS_PROXY) rxs="sì (put: proxy, operatore)" ;;
+      PROXY_NOT_REACHABLE) rxs="sì (put: ? sandbox)" ;;
+      MASTER_CLOSED) rxs="no: chiusa (operatore: rxm open)" ;;
+      VIA_CLOSED) rxs="no: prima $via (operatore)" ;;
+      SOCKET_NOT_REACHABLE) rxs="? sandbox: escalation" ;;
+      MANUAL_ONLY) rxs="no: solo accesso manuale" ;;
+      NO_INVENTORY_ROW) rxs="no: manca in inventario" ;;
+      *) rxs="$why" ;;
+    esac
+    printf '  %-18s %-10s %-16s %-6s %-9s %-7s %-11s %-20s %s\n' "$name" "$typ" "$ip" "$ttl" "$a" "$sts" "$sin" "$pxs" "$rxs"
+    if (( verbose )); then
+      local h r d; h=$(catalog_field "$name" 3); r=$(catalog_field "$name" 4); d=$(catalog_field "$name" 5)
+      [[ -n "$d" ]] && echo "      ${d}"
+      [[ -n "$h" && "$h" != "-" ]] && echo "      hostname: $h"
+      [[ -n "$r" && "$r" != "-" ]] && echo "      riservatezza: $r"
+      [[ "$acc" != rxm ]] && echo "      accesso: $acc"
+    fi
+  done <<<"$recs"
+  echo
+  [[ -f "$CATALOG" ]] || echo "(nessun catalogo $CATALOG: tipo '?'; formato nome<TAB>tipo<TAB>hostname<TAB>riservatezza<TAB>descrizione[<TAB>accesso])"
+  echo "(STATO: aperta | chiusa | ? = socket non raggiungibile da questo processo, non chiusa)"
+  echo "(PROXY: solo con master aperta; serve solo a 'rx put' dietro hop. on | off | locked = keychain non sbloccato"
+  echo "        | stale = socket morto | via <master> = configurata con ProxyJump attraverso quella master)"
+  echo "(RX: si può usare rx su questa master? Le azioni 'operatore' le fa l'operatore: l'agente le chiede, non le lancia."
+  echo "     Per gli agenti: 'rxm status --json', campi capabilities, reason_code, next_action.)"
 }
 
 # --- proxy: agent keychain del bastion inoltrato in locale ----------------------------------------------------------
@@ -133,11 +257,14 @@ rxlog() { mkdir -p "$RXDIR"; printf '%s\t-\trxm\t%s\n' "$(date -Is)" "$*" >> "$R
 
 agent_fps() { SSH_AUTH_SOCK="$1" timeout 5 ssh-add -l 2>/dev/null | awk '{print $2}' | sort | paste -sd, -; }
 
-proxy_state() {   # on | off | locked | stale
+proxy_state() {   # on | off | locked | stale | unknown (socket non raggiungibile da questo processo)
   local sock="$AGDIR/$1.sock" rc=0
   [[ -S "$sock" ]] || { [[ -e "$AGDIR/$1.path" ]] && echo stale || echo off; return 0; }
-  SSH_AUTH_SOCK="$sock" timeout 5 ssh-add -l >/dev/null 2>&1 || rc=$?
-  case $rc in 0) echo on ;; 1) echo locked ;; *) echo stale ;; esac
+  local err; err=$(SSH_AUTH_SOCK="$sock" timeout 5 ssh-add -l 2>&1 >/dev/null) || rc=$?
+  case $rc in
+    0) echo on ;; 1) echo locked ;;
+    *) case "$err" in *"No such file or directory"*|*"Connection refused"*) echo stale ;; *) echo unknown ;; esac ;;
+  esac
 }
 
 # sul bastion: socket dell'agent keychain che risponde. Stampa STATO<TAB>percorso<TAB>impronte
@@ -274,9 +401,8 @@ cmd_close() {
   done <<<"$rows"
 }
 
-decrypt_vault() {   # stampa il vault in chiaro su stdout (passphrase via pinentry, senza cache)
-  [[ -f "$VAULT" ]] || die "vault assente: $VAULT (crealo con 'rxm vault init')"
-  GPG_TTY=$(tty) gpg --quiet --no-symkey-cache --decrypt "$VAULT"
+decrypt_vault() {   # chiaro su stdout (passphrase via pinentry, senza cache); v1 o v2 (rxvault.sh)
+  need_vault_lib; rxv_decrypt "$VAULT"
 }
 
 # Salto attraverso la master <via>: SOLO riuso del suo socket (ControlMaster=no, BatchMode=yes), mai una connessione
@@ -286,8 +412,9 @@ jump_cmd() {
   printf 'ssh -o ControlPath=%s/%s -o ControlMaster=no -o BatchMode=yes -W %%h:%%p %s' "$2" "$1" "$1"
 }
 
-open_with_key() {   # nome ip ttl client via [auth key:<file>:<utente>]
-  local name="$1" ip="$2" ttl="$3" client="$4" via="${5:-}" auth="${6:-key}" key user rc=0 jump=() batch=yes
+open_with_key() {   # nome ip ttl client via [auth key:<file>:<utente>] [chiaro del vault]
+  local name="$1" ip="$2" ttl="$3" client="$4" via="${5:-}" auth="${6:-key}" vault="${7:-}" key user rc=0 jump=() batch=yes
+  local kp="" fifo="" w="" askpass="$CMDIR/.askpass.k" envs=()
   if [[ "$auth" == key:* ]]; then   # chiave propria della master: passphrase eventuale a terminale (BatchMode=no)
     IFS=: read -r _ key user <<<"$auth"; key="$KEYDIR/$key"; batch=no
     [[ -f "$key" ]] || { echo "$name: chiave assente ($key): la installa l'operatore (install -m 600 ...)" >&2; return 1; }
@@ -296,10 +423,21 @@ open_with_key() {   # nome ip ttl client via [auth key:<file>:<utente>]
     [[ -f "$key" ]] || { echo "$name: chiave assente ($key): 'rxm key gen $client' e 'rxm key deploy $name'" >&2; return 1; }
   fi
   [[ -n "$via" ]] && jump=(-o ProxyCommand="$(jump_cmd "$via" "$CMDIR")")
-  ssh -fN -l "$user" -o HostName="$ip" "${jump[@]}" -i "$key" -o IdentitiesOnly=yes -o IdentityAgent=none \
+  if key_is_protected "$key"; then   # passphrase dal vault (voce ssh-key-passphrase = nome del file), se c'è
+    declare -F rxv_get >/dev/null && kp=$(rxv_get "$vault" ssh-key-passphrase "${key##*/}" | cut -f2)
+    if [[ -n "$kp" ]]; then
+      fifo=$(mktemp -u "$CMDIR/.fifo.XXXXXX"); mkfifo -m 600 "$fifo"; write_askpass "$askpass"
+      printf '%s\n' "$kp" > "$fifo" & w=$!
+      envs=(RXM_ASKPAT="*assphrase for key*" RXM_FIFO="$fifo" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force)
+    fi
+    batch=no   # senza voce nel vault la passphrase la chiede ssh a terminale
+  fi
+  env "${envs[@]}" ssh -fN -l "$user" -o HostName="$ip" "${jump[@]}" -i "$key" -o IdentitiesOnly=yes -o IdentityAgent=none \
       -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode="$batch" -o NumberOfPasswordPrompts=1 \
       -o ControlMaster=yes -o ControlPath="$CMDIR/$name" -o ControlPersist="$ttl" \
       -o ConnectTimeout=15 -o StrictHostKeyChecking=yes "$name" </dev/null || rc=$?
+  if [[ -n "$w" ]]; then kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true; rm -f "$fifo" "$askpass"; fi
+  unset kp
   if [[ $rc -eq 0 ]]; then
     date +%s > "$CMDIR/$name.opened"; echo "$name: aperta con chiave ($user@$ip)"
   else
@@ -309,14 +447,14 @@ open_with_key() {   # nome ip ttl client via [auth key:<file>:<utente>]
 
 open_with_password() {   # nome ip ttl vault askpass via
   local name="$1" ip="$2" ttl="$3" vault="$4" askpass="$5" via="${6:-}" user pw fifo writer rc=0 jump=()
-  IFS=$'\t' read -r _ user pw < <(awk -F'\t' -v n="$name" '$1==n' <<<"$vault") || true
+  IFS=$'\t' read -r user pw < <(rxv_get "$vault" ssh-password "$name") || true
   [[ -n "${user:-}" && -n "${pw:-}" ]] || { echo "$name: voce assente nel vault, salto" >&2; return 1; }
   [[ -n "$via" ]] && jump=(-o ProxyCommand="$(jump_cmd "$via" "$CMDIR")")
   fifo=$(mktemp -u "$CMDIR/.fifo.XXXXXX"); mkfifo -m 600 "$fifo"
   printf '%s\n' "$pw" > "$fifo" &
   writer=$!
   # Un solo tentativo di password: un errore non deve contare più volte per i lockout.
-  SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force RXM_FIFO="$fifo" \
+  RXM_ASKPAT='*assword*' SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force RXM_FIFO="$fifo" \
     ssh -fN -l "$user" -o HostName="$ip" "${jump[@]}" \
         -o ControlMaster=yes -o ControlPath="$CMDIR/$name" -o ControlPersist="$ttl" -o NumberOfPasswordPrompts=1 \
         -o ConnectTimeout=15 -o StrictHostKeyChecking=yes "$name" </dev/null || rc=$?
@@ -341,6 +479,10 @@ cmd_open() {
     if is_open "$name"; then echo "$name: già aperta"; continue; fi
     todo+="$name"$'\t'"$ip"$'\t'"$ttl"$'\t'"$client"$'\t'"$auth"$'\t'"${via:--}"$'\n'
     [[ "$auth" == password ]] && need_vault=1
+    if [[ "$auth" == key* && -f "$VAULT" ]]; then   # chiave protetta: la passphrase può stare nel vault
+      local kf; if [[ "$auth" == key:* ]]; then kf="$KEYDIR/$(cut -d: -f2 <<<"$auth")"; else kf=$(key_path "$client"); fi
+      [[ -f "$kf" ]] && key_is_protected "$kf" && need_vault=1
+    fi
   done <<<"$rows"
   [[ -n "$todo" ]] || return 0
   mkdir -p "$CMDIR"; chmod 700 "$CMDIR"
@@ -348,8 +490,7 @@ cmd_open() {
   if [[ $need_vault -eq 1 ]]; then
     vault=$(decrypt_vault) || die "decifratura del vault fallita"
     # Risponde solo alle richieste di password: conferme host key e passphrase di chiavi vengono rifiutate.
-    printf '%s\n' '#!/bin/sh' 'case "$1" in *assword*) cat "$RXM_FIFO";; *) exit 1;; esac' > "$askpass"
-    chmod 700 "$askpass"
+    write_askpass "$askpass"
   fi
   # in ordine di lista: una via aperta in questo stesso giro (riga precedente) è già disponibile
   while IFS=$'\t' read -r name ip ttl client auth via; do
@@ -358,7 +499,7 @@ cmd_open() {
     if [[ -n "$via" ]] && ! is_open "$via"; then
       echo "$name: la master '$via' (via) è chiusa: prima 'rxm open $via'. Nessun tentativo." >&2; continue
     fi
-    if [[ "$auth" == key || "$auth" == key:* ]]; then open_with_key "$name" "$ip" "$ttl" "$client" "$via" "$auth" || true
+    if [[ "$auth" == key || "$auth" == key:* ]]; then open_with_key "$name" "$ip" "$ttl" "$client" "$via" "$auth" "$vault" || true
     else open_with_password "$name" "$ip" "$ttl" "$vault" "$askpass" "$via" || true; fi
   done <<<"$todo"
   unset vault
@@ -518,32 +659,225 @@ cmd_gen_ssh() {
     echo "ATTENZIONE: aggiungi in CIMA a ~/.ssh/config (prima di ogni Host): Include ~/.ssh/rx_masters.conf"
 }
 
-# Il chiaro per l'editor sta in una variabile GLOBALE: una 'local' sparisce prima della trap EXIT, set -u la ferma e il
-# file restava in /dev/shm fino al riavvio (difetto fino alla 0.1.0, corretto nella 0.1.1).
+# --- vault (rxvault.sh): v2 tipizzato, una passphrase per sessione, migrazione da v1 --------------------------------
+RXV_LIB="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/rxvault.sh"
+# shellcheck source=rxvault.sh
+[[ -r "$RXV_LIB" ]] && source "$RXV_LIB"   # senza libreria status e proxy funzionano; vault e open con password no
+need_vault_lib() { declare -F rxv_decrypt >/dev/null || die "manca $RXV_LIB (installazione incompleta)"; }
+VAULT_USAGE="uso: rxm vault init | edit | check | migrate | keys [list | protect <file> | unprotect <file>]"
+
+key_is_protected() { ! ssh-keygen -y -P '' -f "$1" >/dev/null 2>&1; }   # vero se la chiave chiede una passphrase
+
+# askpass che legge da una FIFO solo i prompt che corrispondono al pattern ($RXM_ASKPAT); tutto il resto: rifiuto
+write_askpass() {   # file
+  printf '%s\n' '#!/bin/sh' 'case "$1" in $RXM_ASKPAT) cat "$RXM_FIFO";; *) exit 1;; esac' > "$1"; chmod 700 "$1"
+}
+
+vault_crosscheck() {   # chiaro: confronto con masters.tsv e apis.tsv, solo nomi
+  local text="$1" name auth
+  while IFS=$'\t' read -r name _ _ _ _ auth _; do
+    [[ "${auth:-password}" == password ]] || continue
+    [[ -n "$(rxv_get "$text" ssh-password "$name")" ]] || echo "  master $name (auth=password): nessuna voce ssh-password"
+  done < <(select_masters all)
+  local apis="$RXDIR/apis.tsv" entry
+  [[ -f "$apis" ]] && while IFS=$'\t' read -r _ _ _ _ _ entry _; do
+    [[ -z "$entry" || "$entry" == - ]] && continue
+    [[ -n "$(rxv_get "$text" api-token "$entry")" ]] || echo "  api (voce $entry): nessuna voce api-token"
+  done < <(grep -v '^#' "$apis")
+  local k f
+  for k in "$KEYDIR"/*; do
+    [[ -f "$k" && "$k" != *.pub && "$k" != *.bak* ]] || continue
+    f=${k##*/}
+    if key_is_protected "$k"; then
+      [[ -n "$(rxv_get "$text" ssh-key-passphrase "$f")" ]] || echo "  chiave $f: protetta, passphrase non nel vault (la chiede ssh a terminale)"
+    fi
+  done
+}
+
+vault_migrate_text() {   # chiaro v1 -> chiaro v2 (stdout); chiede il tipo solo quando non si deduce
+  local v1="$1" name user secret auth typ
+  printf '%s\n# voce<TAB>tipo<TAB>utente<TAB>segreto   (tipi: %s)\n' "$RXV_HEADER" "$RXV_TYPES"
+  while IFS=$'\t' read -r name user secret; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    auth=$(awk -F'\t' -v n="$name" '!/^#/ && $1==n {print ($6==""?"password":$6); exit}' "$MASTERS")
+    if [[ "$auth" == password ]]; then typ=ssh-password
+    elif [[ "$name" == api-* ]]; then typ=api-token
+    else
+      echo "Voce '$name' (utente '$user'): di che tipo è?  1) ssh-password  2) api-token  3) vcenter  4) ssh-key-passphrase" >/dev/tty
+      local c; IFS= read -r -p "Scelta [1-4]: " c </dev/tty
+      case "$c" in 1) typ=ssh-password ;; 2) typ=api-token ;; 3) typ=vcenter ;; 4) typ=ssh-key-passphrase ;;
+        *) echo "rxm: scelta non valida per '$name': migrazione interrotta, niente scritto" >&2; return 1 ;; esac
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$name" "$typ" "${user:--}" "$secret"
+  done <<<"$v1"
+}
+
+vault_keys_list() {
+  local k f text="${1:-}"
+  printf '  %-28s %-10s %s\n' CHIAVE PROTETTA "PASSPHRASE NEL VAULT"   # 'sì' ha 3 byte: larghezza 11
+  for k in "$KEYDIR"/*; do
+    [[ -f "$k" && "$k" != *.pub && "$k" != *.bak* ]] || continue
+    f=${k##*/}
+    if key_is_protected "$k"; then
+      if [[ -n "$text" ]]; then [[ -n "$(rxv_get "$text" ssh-key-passphrase "$f")" ]] && v=sì || v=no; else v="(vault non letto: 'rxm vault check')"; fi
+      printf '  %-28s %-11s %s\n' "$f" sì "$v"
+    else
+      printf '  %-28s %-10s %s\n' "$f" NO -
+    fi
+  done
+}
+
+# protegge una chiave con una passphrase casuale (mai mostrata) e la registra nel vault v2. Ordine: prima il vault
+# (così la passphrase non si perde), poi la chiave, poi la verifica (stessa chiave pubblica).
+vault_key_protect() {   # file passphrase_vault chiaro
+  local f="$1" pp="$2" text="$3" k="$KEYDIR/$1" kp pub0 pub1 fifo askpass w rc=0
+  [[ -f "$k" ]] || die "chiave assente: $k"
+  key_is_protected "$k" && { echo "$f: già protetta"; return 0; }
+  [[ -z "$(rxv_get "$text" ssh-key-passphrase "$f")" ]] || die "$f: il vault ha già una passphrase per questa chiave"
+  pub0=$(ssh-keygen -y -P '' -f "$k") || die "$f: chiave pubblica non leggibile"
+  kp=$(openssl rand -base64 33 | tr -d '\n') || die "openssl rand fallito"
+  text="$text"$'\n'"$f"$'\tssh-key-passphrase\t-\t'"$kp"
+  rxv_validate "$text" || die "vault non valido dopo l'aggiunta: niente scritto"
+  rxv_encrypt "$VAULT" "$pp" "$text" || die "scrittura del vault fallita: chiave non toccata"
+  echo "$f: passphrase registrata nel vault"
+  fifo=$(mktemp -u "$CMDIR/.fifo.XXXXXX"); mkfifo -m 600 "$fifo"; askpass="$CMDIR/.askpass"; write_askpass "$askpass"
+  # due richieste (nuova e conferma): lo scrittore ripete finché non viene fermato; un cat può leggere più righe
+  # in una volta e ssh usa solo la prima, quindi ogni richiesta riceve la passphrase (un ciclo a 2 si inceppava)
+  ( trap '' PIPE; while :; do printf '%s\n' "$kp" > "$fifo"; done ) 2>/dev/null & w=$!   # SIGPIPE ignorato: non muore tra le due
+  RXM_ASKPAT='*assphrase*' RXM_FIFO="$fifo" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
+    timeout 30 ssh-keygen -q -p -P '' -f "$k" </dev/null >/dev/null || rc=$?
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true; rm -f "$fifo" "$askpass"
+  (( rc == 0 )) || die "$f: ssh-keygen -p fallito (rc=$rc): chiave invariata, passphrase nel vault inutilizzata"
+  pub1=$(key_pub_with "$k" "$kp") || die "$f: protetta ma la verifica con la passphrase del vault fallisce: 'rxm vault keys unprotect $f'"
+  [[ "$pub0" == "$pub1" ]] || die "$f: chiave pubblica diversa dopo la protezione (non dovrebbe succedere)"
+  unset kp; echo "$f: protetta, verificata (stessa chiave pubblica)"
+}
+
+key_pub_with() {   # file passphrase: chiave pubblica, con la passphrase passata via askpass
+  local k="$1" kp="$2" fifo askpass w rc=0 out
+  fifo=$(mktemp -u "$CMDIR/.fifo.XXXXXX"); mkfifo -m 600 "$fifo"; askpass="$CMDIR/.askpass.y"; write_askpass "$askpass"
+  printf '%s\n' "$kp" > "$fifo" & w=$!
+  out=$(RXM_ASKPAT='*assphrase*' RXM_FIFO="$fifo" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
+        timeout 30 ssh-keygen -y -f "$k" </dev/null 2>/dev/null) || rc=$?
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true; rm -f "$fifo" "$askpass"
+  (( rc == 0 )) && printf '%s\n' "$out"
+}
+
+vault_key_unprotect() {   # file passphrase_vault chiaro: rollback di protect (chiave di nuovo senza passphrase)
+  local f="$1" pp="$2" text="$3" k="$KEYDIR/$1" kp fifo askpass w rc=0
+  [[ -f "$k" ]] || die "chiave assente: $k"
+  key_is_protected "$k" || { echo "$f: già senza passphrase"; return 0; }
+  kp=$(rxv_get "$text" ssh-key-passphrase "$f" | cut -f2)
+  [[ -n "$kp" ]] || die "$f: nessuna passphrase nel vault per questa chiave"
+  fifo=$(mktemp -u "$CMDIR/.fifo.XXXXXX"); mkfifo -m 600 "$fifo"; askpass="$CMDIR/.askpass"; write_askpass "$askpass"
+  printf '%s\n' "$kp" > "$fifo" & w=$!
+  RXM_ASKPAT='*assphrase*' RXM_FIFO="$fifo" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
+    timeout 30 ssh-keygen -q -p -N '' -f "$k" </dev/null >/dev/null || rc=$?
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true; rm -f "$fifo" "$askpass"
+  unset kp
+  (( rc == 0 )) || die "$f: ssh-keygen -p fallito (rc=$rc)"
+  text=$(awk -F'\t' -v f="$f" '!($1==f && $2=="ssh-key-passphrase")' <<<"$text")
+  rxv_encrypt "$VAULT" "$pp" "$text" || die "chiave sprotetta ma vault non aggiornato: voce $f da togliere con 'rxm vault edit'"
+  echo "$f: di nuovo senza passphrase, voce tolta dal vault"
+}
+
+cmd_vault() {
+  need_tty "rxm vault"; need_vault_lib
+  local sub="${1:-}"; shift || true
+  local pp text v
+  mkdir -p "$CMDIR"; chmod 700 "$CMDIR"
+  case "$sub" in
+    init)
+      [[ ! -f "$VAULT" ]] || die "il vault esiste già: 'rxm vault edit' (o 'rxm vault migrate' se è in formato v1)"
+      echo "Vault nuovo (v2). Scegli una passphrase (almeno 12 caratteri): rxm, rapi e vci la chiederanno a ogni apertura."
+      pp=$(rxv_read_pass conferma) || exit 2
+      text=$(printf '%s\n# voce<TAB>tipo<TAB>utente<TAB>segreto   (tipi: %s)\n' "$RXV_HEADER" "$RXV_TYPES"
+             while IFS=$'\t' read -r name _ _ _ _ auth _; do
+               [[ "${auth:-password}" == password ]] && printf '# %s\tssh-password\t<utente>\t<password>\n' "$name"
+             done < <(select_masters all))
+      vault_edit_loop "$pp" "$text" ;;
+    edit)
+      pp=$(rxv_read_pass) || exit 2
+      text=$(rxv_decrypt "$VAULT" "$pp") || die "decifratura del vault fallita"
+      [[ $(rxv_version "$text") == 2 ]] || die "vault in formato v1: prima 'rxm vault migrate'"
+      vault_edit_loop "$pp" "$text" ;;
+    check)
+      text=$(rxv_decrypt "$VAULT") || die "decifratura del vault fallita"
+      v=$(rxv_version "$text")
+      echo "vault $VAULT: formato v$v"
+      [[ $v == 2 ]] && { rxv_validate "$text" && echo "  sintassi: ok"; } || echo "  formato v1: 'rxm vault migrate' per passare al v2"
+      echo "  voci (voce, tipo, utente; segreti non mostrati):"
+      rxv_list "$text" | awk -F'\t' '{printf "    %-28s %-20s %s\n", $1, $2, $3}'
+      local cc; cc=$(vault_crosscheck "$text")
+      if [[ -n "$cc" ]]; then echo "  confronto con masters.tsv, apis.tsv e chiavi: da sistemare"; else
+        echo "  confronto con masters.tsv, apis.tsv e chiavi: tutto allineato"; fi
+      [[ -z "$cc" ]] || sed 's/^/  /' <<<"$cc"
+      unset text ;;
+    migrate)
+      local v1 v2 stamp; stamp=$(date -u +%Y%m%dT%H%MZ)
+      echo "Migrazione del vault da v1 a v2: stessa passphrase; il vecchio resta in $VAULT.v1-$stamp."
+      pp=$(rxv_read_pass) || exit 2
+      v1=$(rxv_decrypt "$VAULT" "$pp") || die "decifratura del vault fallita: niente cambiato"
+      [[ $(rxv_version "$v1") == 1 ]] || die "il vault è già v2: niente da fare"
+      v2=$(vault_migrate_text "$v1") || exit 1
+      rxv_validate "$v2" || die "vault v2 non valido (righe sopra): niente scritto. Correggi il v1 con un editor e riprova"
+      echo "Confronto in memoria (solo nomi e conteggi):"
+      rxv_compare "$v1" "$v2" || die "il v2 non riproduce il v1: niente scritto"
+      cp -p "$VAULT" "$VAULT.v1-$stamp"
+      rxv_encrypt "$VAULT" "$pp" "$v2" || die "scrittura fallita: il vault v1 è intatto"
+      rm -f "$VAULT.prev"   # la copia del v1 è $VAULT.v1-$stamp
+      echo "vault migrato a v2. Rollback: mv $VAULT.v1-$stamp $VAULT"
+      unset v1
+      echo; echo "Chiavi in $KEYDIR:"; vault_keys_list "$v2"
+      echo "Per proteggere una chiave senza passphrase (passphrase casuale nel vault, rxm la usa da sé):"
+      echo "  rxm vault keys protect <file>     (rollback: rxm vault keys unprotect <file>)"
+      unset v2 ;;
+    keys)
+      local op="${1:-list}" f="${2:-}"
+      case "$op" in
+        list) vault_keys_list ;;
+        protect|unprotect)
+          [[ -n "$f" && "$f" =~ ^[A-Za-z0-9._-]+$ ]] || die "$VAULT_USAGE"
+          pp=$(rxv_read_pass) || exit 2
+          text=$(rxv_decrypt "$VAULT" "$pp") || die "decifratura del vault fallita"
+          [[ $(rxv_version "$text") == 2 ]] || die "vault in formato v1: prima 'rxm vault migrate'"
+          if [[ "$op" == protect ]]; then vault_key_protect "$f" "$pp" "$text"; else vault_key_unprotect "$f" "$pp" "$text"; fi
+          rxlog "vault keys $op $f" ;;
+        *) die "$VAULT_USAGE" ;;
+      esac ;;
+    *) die "$VAULT_USAGE" ;;
+  esac
+  unset pp text
+}
+
+# editor sul chiaro in /dev/shm (RAM), validazione, ricifratura con la stessa passphrase; errori: si torna all'editor
+# Il file in chiaro per l'editor: variabile GLOBALE e pulizia esplicita. In 0.1.x la trap EXIT usava una 'local' di
+# cmd_vault: all'uscita dello script la variabile non esisteva più, set -u fermava la trap e il chiaro restava in
+# /dev/shm fino al riavvio (difetto dal 2026-10-20, trovato il 2026-12-05).
 RXV_TMP=""
 rxv_shred() { [[ -n "$RXV_TMP" && -e "$RXV_TMP" ]] && { shred -u "$RXV_TMP" 2>/dev/null || rm -f "$RXV_TMP"; }; RXV_TMP=""; }
 
-cmd_vault() {
-  need_tty "rxm vault"
-  local tmp
-  tmp=$(mktemp /dev/shm/rxvault.XXXXXX); RXV_TMP="$tmp"
+vault_edit_loop() {   # passphrase chiaro
+  local pp="$1" ans rc=0
+  RXV_TMP=$(mktemp /dev/shm/rxvault.XXXXXX)
   trap rxv_shred EXIT; trap 'rxv_shred; exit 130' INT TERM HUP
-  case "${1:-}" in
-    init)
-      [[ ! -f "$VAULT" ]] || die "il vault esiste già: usa 'rxm vault edit'"
-      printf '# nome<TAB>utente<TAB>password   (nome = colonna 1 di %s)\n' "$MASTERS" > "$tmp"
-      while IFS=$'\t' read -r name _; do printf '%s\t\t\n' "$name" >> "$tmp"; done < <(select_masters all) ;;
-    edit) decrypt_vault > "$tmp" || die "decifratura del vault fallita" ;;
-    *) die "uso: rxm vault init|edit" ;;
-  esac
-  "${EDITOR:-nano}" "$tmp"
-  echo "Cifratura (GPG simmetrico AES256): inserisci la passphrase del vault."
-  local rc=0
-  GPG_TTY=$(tty) gpg --quiet --yes --no-symkey-cache --symmetric --cipher-algo AES256 -o "$VAULT.new" "$tmp" &&
-    mv "$VAULT.new" "$VAULT" && chmod 600 "$VAULT" && echo "vault salvato: $VAULT" || rc=$?
+  printf '%s\n' "$2" > "$RXV_TMP"
+  while :; do
+    "${EDITOR:-nano}" "$RXV_TMP"
+    rxv_validate "$(cat "$RXV_TMP")" && break
+    read -r -p "Vault non valido (righe sopra). Riapro l'editor? [S/n] " ans
+    [[ "$ans" == [nN] ]] && { rxv_shred; echo "annullato: vault invariato"; return 1; }
+  done
+  # niente cambiato: non si riscrive, così $VAULT.prev resta la copia della modifica precedente
+  [[ -f "$VAULT" && "$(cat "$RXV_TMP")" == "$2" ]] && { rxv_shred; echo "nessuna modifica: vault invariato"; return 0; }
+  rxv_encrypt "$VAULT" "$pp" "$(cat "$RXV_TMP")" || rc=$?
   rxv_shred
-  return "$rc"
+  (( rc == 0 )) || die "scrittura del vault fallita: vault invariato"
+  echo "vault salvato: $VAULT (precedente in $VAULT.prev)"
+  rxlog "vault scritto"
 }
+
+[[ -n "${RXM_SOURCE_ONLY:-}" ]] && return 0   # per i test: solo le funzioni, nessun comando
 
 case "${1:-}" in
   status)  shift; cmd_status "$@" ;;

@@ -27,7 +27,15 @@ function Connect-Saved {
 
 switch ($Action) {
     "login" {
-        $cred = Get-Credential -Message "vCenter $server"
+        if ($env:VCI_CRED_STDIN -eq "1") {
+            # dal vault, via tools/vci: utente e password su due righe di stdin (pipe)
+            $u = [Console]::In.ReadLine()
+            $sec = ConvertTo-SecureString ([Console]::In.ReadLine()) -AsPlainText -Force
+            $cred = [pscredential]::new($u, $sec)
+            Remove-Variable sec
+        } else {
+            $cred = Get-Credential -Message "vCenter $server"
+        }
         $s = Connect-VIServer -Server $server -Port $port -Credential $cred
         Remove-Variable cred
         Set-Content -LiteralPath $sesFile -Value $s.SessionSecret -NoNewline

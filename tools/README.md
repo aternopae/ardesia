@@ -2,12 +2,13 @@
 
 | Strumento | Cosa fa |
 |---|---|
-| `rx` | Esegue comandi su un target: via bastion + `hop`, sul bastion stesso (`=<IP>`), in routing diretto (`-`), su apparati di rete (`-net`). Logga in `~/.rx/rx.log`. Exit 4 = master chiusa. |
-| `rxm` | Sessioni master ssh (ControlMaster) verso bastion e apparati diretti: chiave ed25519 per cliente (`auth=key`) o password da un vault GPG locale. |
+| `rx` | Esegue comandi su un target: via bastion + `hop`, sul bastion stesso (`=<IP>`), in routing diretto (`-`), su apparati di rete (`-net`). Logga in `~/.rx/rx.log`. Exit 4 = master chiusa, 11 = socket della master non raggiungibile da questo processo (sandbox dell'agente: escalation, non `rxm open`). |
+| `rxm` | Sessioni master ssh (ControlMaster) verso bastion e apparati diretti: chiave ed25519 per cliente (`auth=key`) o password dal vault (`rxvault.md`); `rxm status --json` per gli agenti (contratto sotto). |
 | `rapi` | API REST dei clienti (es. Jira): token dal vault tenuto in un processo locale con TTL, policy default deny in `clients/<c>/integrations/<api>.policy.toml`, risposte ripulite; auth `bearer`, `basic`, `header:<Nome>`; certificati auto-firmati con `pin=<sha256>`. Specifica: `rapi-spec.md`. Fase 2: scritture con `rapi send`, approvate una per una sulla console del terminale di `rapi open` (opzione `approve=<s>`, 300 s); con l'opzione `popup` anche da un popup Sì/No di Windows (WSL), che indebolisce la garanzia della console (`rapi-spec.md` §6). |
-| `vci` | PowerCLI verso un vCenter: `vci login` lo fa l'operatore da terminale (Get-Credential), su disco resta solo l'identificativo di sessione in `~/.rx/vci/<server>.session` (0600); Claude usa `vci status` e `vci run -c '...'` / `vci run file.ps1`. Server in `VCI_SERVER`; vCenter dietro un bastion: `VCI_VIA=<master rxm>` (inoltro sulla master, porta `VCI_PORT`); TLS verificato con `~/.rx/vci/ca-bundle.pem` (CA di sistema + VMCA del vCenter). Richiede `pwsh` e il modulo PowerCLI. La sola lettura la garantisce il ruolo dell'account in vCenter, non lo script. Descrittore d'esempio: `clients/demo/integrations/vcenter.md`. |
+| `vci` | PowerCLI verso un vCenter: `vci login` lo fa l'operatore da terminale (credenziale dal vault, voce `vcenter-<nome corto>`, altrimenti Get-Credential), una riga per comando in `~/.rx/vci.log`; su disco resta solo l'identificativo di sessione in `~/.rx/vci/<server>.session` (0600); Claude usa `vci status` e `vci run -c '...'` / `vci run file.ps1`. Server in `VCI_SERVER`; vCenter dietro un bastion: `VCI_VIA=<master rxm>` (inoltro sulla master, porta `VCI_PORT`); TLS verificato con `~/.rx/vci/ca-bundle.pem` (CA di sistema + VMCA del vCenter). Richiede `pwsh` e il modulo PowerCLI. La sola lettura la garantisce il ruolo dell'account in vCenter, non lo script. Descrittore d'esempio: `clients/demo/integrations/vcenter.md`. |
 | `install.sh` | Link di `rx`/`rxm`/`rapi`/`vci`/`agents-tmux` in `~/bin` e file vuoti in `~/.rx`. |
 | `agents-tmux` | Sessione tmux `agents` dalla radice del repo; le deleghe di `agents/delega` vi aprono una finestra ciascuna (regole in `CONTRIBUTING.md`). |
+| `rxvault.sh` | Funzioni comuni del vault (formato v2, lettura, validazione, scrittura con rilettura), incluse da `rxm` e `vci`. Formato, comandi e aggiornamento dalla 0.1.x: `rxvault.md`. |
 | `windows-remoting.md` | Proposta: canale PowerShell remoto verso domini Windows (codepage, trasferimento file, regole). |
 
 ## Installazione (per ogni collega)
@@ -28,12 +29,18 @@ Poi, a mano:
    In inventario l'apparato va col nome della master e bastion `-net` (o `-`): `rx` usa solo il socket della master.
 2. `~/.rx/inventory.tsv`: una riga per host (`fqdn  bastion  ambiente  cliente`, TAB). Bastion = IP del bastion,
    `=<IP>` per il bastion stesso, `-` o `-net` per routing diretto. Valori per cliente: `clients/<c>/ACCESS.md`.
+   Facoltativo, `~/.rx/catalog.tsv` (`nome  tipo  hostname  riservatezza  descrizione  [accesso]`, TAB, personale;
+   nome = per noi, hostname = reale, `-` finché non letto; accesso `rxm` (default) o `manuale[:<motivo>]` per le
+   master che non si usano con rxm/rx): `rxm status` raggruppa per cliente e ordina per tipo (`?` se manca la voce);
+   `-c <cliente>`, `-t <tipo>` filtrano (anche insieme); `-v` aggiunge descrizione, hostname, riservatezza, accesso.
+   Nomi delle master: `<cliente>-<oggetto>` (es. `demo-zabbix`).
 3. `rxm gen-ssh` (genera `~/.ssh/rx_masters.conf`) e in cima a `~/.ssh/config`: `Include ~/.ssh/rx_masters.conf`.
-4. `rxm vault init`: `nome<TAB>utente<TAB>password`, una riga per master; passphrase a scelta (mai salvata).
+4. `rxm vault init`: vault v2, `voce<TAB>tipo<TAB>utente<TAB>segreto` (`rxvault.md`); passphrase di almeno 12 caratteri,
+   mai salvata. Da una 0.1.x: `rxm vault check`, poi `rxm vault migrate` (`rxvault.md`, "Aggiornamento dalla 0.1.x").
 5. API (`rapi`, se servono): riga in `~/.rx/apis.tsv` (`nome  cliente  base_url  auth  ttl  voce_vault  rete  opzioni`,
    TAB; es. `demo-jira  demo  https://<jira>  bearer  8h  api-demo-jira  direct  -`; auth `bearer|basic|header:<Nome>`,
    opzioni `ca=<file>` oppure `pin=<sha256 del certificato>` per gli auto-firmati, vedi `rapi-spec.md` §4) e nel vault
-   `api-<cliente>-<api><TAB><utente><TAB><token>` (`rxm vault edit`).
+   `api-<cliente>-<api><TAB>api-token<TAB><utente><TAB><token>` (`rxm vault edit`).
 6. Chiavi per cliente (al posto della password, dove il cliente le ammette): riga in `~/.rx/keys.tsv`
    (`cliente  from  opzioni  [utente]`, TAB; es. `demo  10.99.0.0/24  restrict,port-forwarding,pty`; `from=`
    obbligatorio), poi `rxm key gen <cliente>`, con la master aperta `rxm key deploy <master>` (backup di
@@ -46,8 +53,8 @@ Poi, a mano:
 8. Proxy (bastion con `hop` e keychain): `rxm proxy up <master>` inoltra l'agent keychain del bastion in
    `~/.rx/agents/<master>.sock` attraverso la master aperta; la chiave sysadmin resta sul bastion, la WSL chiede solo
    firme (base per `ssh -J` diretto ai target). Solo master che in `inventory.tsv` fanno da bastion; rc 3 = keychain
-   non sbloccato, rc 4 = master chiusa. `rxm status` colonna PROXY (`on`, `off`, `locked`, `stale`); `rxm proxy down`,
-   e `rxm close` lo toglie da sé. Lanciabile anche da Claude (nessuna credenziale, stesso potere di `rx` via `hop`).
+   non sbloccato, rc 4 = master chiusa. `rxm status` colonna PROXY (`on`, `off`, `locked`, `stale`, `unknown`), solo a master aperta; `rxm proxy down`,
+   e `rxm close` lo toglie da sé. Lo attiva l'operatore: l'agente lo chiede (`rxm status --json`, `next_action`).
 9. Host key dei target per l'accesso diretto: `rxm hostkeys <fqdn>...` le legge sul target via `hop` (tutti i tipi:
    il client preferisce ED25519, il known_hosts dei bastion spesso ha solo ECDSA) e le scrive in
    `~/.rx/known_hosts.<master>`, poi controllo stretto (mai "yes" alla cieca). Chiave registrata cambiata o sparita:
@@ -68,8 +75,36 @@ Poi, a mano:
     `.rxbak-<data>`, proprietario e permessi del vecchio), nuovo `root:root 0644` salvo `--owner`/`--mode`.
     Exit: 7 sha256 diverso, 8 sensibile, 9 troppo grande, 10 esiste già. In `rx.log` percorsi, dimensione e sha256.
 
+## `rxm status --json` (contratto per gli agenti)
+Sola lettura: nessuna connessione nuova, nessuna autenticazione; lo stato è quello visto **dal processo che lo
+lancia** (una sandbox può non raggiungere i socket, o non far partire ssh). Exit 0, 2 per uso errato.
+`schema_version: 1`, `generated_at` in UTC; per ogni master: `customer`, `type`, `name`, `address`, `ttl`, `auth`
+(senza percorsi di chiavi), `master_state` (`open` | `closed` | `unknown`), `opened_at`, `via`, `via_state`, `proxy`
+(`not_applicable` | `off` | `on` | `locked` | `stale` | `unknown`, `null` a master non aperta), `access` (`rxm` |
+`manuale...`), `in_inventory`, `capabilities` (`exec`, `get`, `put`: `ready` | `blocked`), `reason_code`,
+`next_action`, `agent_can_activate` (sempre `false`).
+
+| `reason_code` | Significato | `next_action` |
+|---|---|---|
+| `OK` | rx usabile, anche `put` | `none` |
+| `PUT_NEEDS_PROXY` | exec e get sì; `put` dietro `hop` vuole il proxy | `put:ask_operator:rxm proxy up <nome>` |
+| `PROXY_NOT_REACHABLE` | exec e get sì; agent del proxy non raggiungibile da qui | `put:rerun_with_escalation` |
+| `MASTER_CLOSED` | master chiusa | `ask_operator:rxm open <nome>` |
+| `VIA_CLOSED` | chiusa, e anche la master di salto | `ask_operator:rxm open <via>, poi rxm open <nome>` |
+| `SOCKET_NOT_REACHABLE` | socket presente ma non raggiungibile da qui (sandbox): **non** chiusa | `rerun_with_escalation` |
+| `MANUAL_ONLY` | accesso solo manuale (catalogo) | `operator_manual_access` |
+| `NO_INVENTORY_ROW` | aperta, ma nessun host in inventario la usa | `ask_operator:riga in inventory.tsv` |
+
+`ask_operator:` = l'agente chiede, l'operatore esegue. "Chiusa" solo quando ssh dice che il socket è assente o morto;
+ogni altro errore con il socket presente è `unknown` (in una sandbox ssh può fermarsi su "Bad owner or permissions"
+dei file di `/etc/ssh`: è la vista della sandbox, non un difetto da correggere). Test:
+`tools/tests/test_rxm_status.sh` (ssh finto, nessuna rete).
+
 ## Sicurezza
-- Vault GPG simmetrico senza cache: decifrato solo in RAM durante `rxm open`/`rxm vault edit`.
+- Vault GPG simmetrico senza cache, formato v2 tipizzato (`rxvault.md`): il chiaro solo in variabili e pipe; per
+  `rxm vault edit` un file in `/dev/shm` cancellato con `shred` anche su errore o interruzione. Passphrase delle chiavi
+  in `~/.rx/keys/` facoltative e guidate (`rxm vault keys protect`). Collaudo: `tools/tests/test_vault.sh` (lo lancia
+  l'operatore: all'agente gpg è negato).
 - Chiavi `rxm key`: ed25519 senza passphrase in `~/.rx/keys/` (600), usate solo da `rxm open` (`IdentitiesOnly`,
   `IdentityAgent=none`, niente password come ripiego). Mitigazione: `from=` (solo dalla VPN/ufficio) e `restrict`
   nella riga di `authorized_keys`; la chiave dà solo l'utente personale sul bastion, root sui target resta dietro lo

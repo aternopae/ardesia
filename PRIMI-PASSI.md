@@ -98,9 +98,11 @@ Include ~/.ssh/rx_masters.conf
 ```
 rxm vault init
 ```
-Si apre nano con una riga per master: completa `nome<TAB>utente<TAB>password`, salva, esci, scegli la passphrase
-del vault (non è salvata da nessuna parte: se la perdi rifai il vault).
-**Verifica**: `ls -l ~/.rx/vault.gpg` (600).
+Scegli la passphrase del vault (almeno 12 caratteri, chiesta due volte; non è salvata da nessuna parte: se la perdi
+rifai il vault). Si apre nano con una riga d'esempio commentata per ogni master con password: per ciascuna scrivi
+`<master>` Tab `ssh-password` Tab `<utente>` Tab `<password>`, con il tasto Tab (Alt+P mostra i TAB come `»`); salva
+ed esci. Una riga sbagliata riapre l'editor. Formato e tipi: `tools/rxvault.md`.
+**Verifica**: `rxm vault check` (voci senza segreti, "tutto allineato"); `ls -l ~/.rx/vault.gpg` (600).
 
 ### B4. Inventario
 `~/.rx/inventory.tsv` (TAB):
@@ -150,7 +152,7 @@ Dettagli e comandi FortiOS: `docs/04-fortigate-rest.md`.
    `api = "acme-fgt"`. Nel descrittore `fgt.md` aggiorna client, base_url, vault, network.
 4. `~/.rx/apis.tsv` (TAB):
    `acme-fgt	acme	https://10.99.0.1	bearer	8h	api-acme-fgt	direct	pin=<impronta>`
-5. Token nel vault: `rxm vault edit` → riga `api-acme-fgt	claude-ro	<token>`.
+5. Token nel vault: `rxm vault edit` → riga `api-acme-fgt	api-token	claude-ro	<token>`.
 6. Prova a secco: `rapi policy acme-fgt check GET /api/v2/monitor/system/status` → `allowed: true`.
 7. In un terminale dedicato: `rapi open acme-fgt` (resta in primo piano).
 8. Da un altro terminale: `rapi read acme-fgt GET /api/v2/monitor/system/status`.
