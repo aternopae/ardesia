@@ -2,6 +2,24 @@
 
 Versioni e regole: `docs/versionamento.md`. Prima versione numerata: 0.1.0; prima, consegne senza numero (in fondo).
 
+## 0.1.1 (2026-12-05)
+### Sicurezza
+- **`rxm vault init` e `rxm vault edit` lasciavano il vault in chiaro in `/dev/shm`** fino al riavvio della macchina
+  (o della WSL), in un file `rxvault.XXXXXX` leggibile solo dal proprietario (600). Il nome del file temporaneo stava
+  in una variabile `local`: all'uscita della funzione la variabile non esiste più, la `trap EXIT` che doveva
+  cancellarlo si fermava su `set -u` (`tmp: unbound variable`) e il file restava. Presente dal 2026-10-20, prima
+  della 0.1.0, quindi anche nella 0.1.0.
+  - **Correzione** (`tools/rxm`): nome del file in una variabile globale; il file viene cancellato con `shred -u`
+    subito dopo la cifratura e anche quando l'editor o gpg falliscono o rxm viene interrotto (INT, TERM, HUP).
+    Se gpg fallisce, `rxm vault` esce con il codice di gpg invece di proseguire in silenzio.
+  - **Cosa fare** se si è usato `rxm vault init` o `edit` con una versione precedente: `ls -l /dev/shm/rxvault.*`;
+    ogni file trovato è una copia in chiaro del vault di quel momento: `shred -u /dev/shm/rxvault.*`. Un riavvio
+    della macchina (in WSL `wsl --shutdown` da Windows) svuota comunque `/dev/shm`. Se la macchina è condivisa con
+    altri utenti con privilegi di root, o se `/dev/shm` è finito in un backup, valutare il cambio dei segreti
+    contenuti in quel vault.
+  - Collaudo: per `init`, `edit`, `edit` con gpg che fallisce ed `edit` interrotto da TERM, nessun residuo in
+    `/dev/shm`; la 0.1.0 lascia un residuo in tutti e quattro i casi (gpg ed editor finti, HOME temporanea).
+
 ## 0.1.0 (2026-12-04)
 - **Regole orizzontali** nel metodo: tre perimetri dell'operatore (clienti, azienda, personale) e classe × perimetro
   della macchina (sezione F); "Censimenti e CMDB" (sezione D: la realtà vince, lo strato dell'agente come prove

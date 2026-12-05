@@ -518,11 +518,16 @@ cmd_gen_ssh() {
     echo "ATTENZIONE: aggiungi in CIMA a ~/.ssh/config (prima di ogni Host): Include ~/.ssh/rx_masters.conf"
 }
 
+# Il chiaro per l'editor sta in una variabile GLOBALE: una 'local' sparisce prima della trap EXIT, set -u la ferma e il
+# file restava in /dev/shm fino al riavvio (difetto fino alla 0.1.0, corretto nella 0.1.1).
+RXV_TMP=""
+rxv_shred() { [[ -n "$RXV_TMP" && -e "$RXV_TMP" ]] && { shred -u "$RXV_TMP" 2>/dev/null || rm -f "$RXV_TMP"; }; RXV_TMP=""; }
+
 cmd_vault() {
   need_tty "rxm vault"
   local tmp
-  tmp=$(mktemp /dev/shm/rxvault.XXXXXX)
-  trap 'shred -u "$tmp" 2>/dev/null || rm -f "$tmp"' EXIT
+  tmp=$(mktemp /dev/shm/rxvault.XXXXXX); RXV_TMP="$tmp"
+  trap rxv_shred EXIT; trap 'rxv_shred; exit 130' INT TERM HUP
   case "${1:-}" in
     init)
       [[ ! -f "$VAULT" ]] || die "il vault esiste già: usa 'rxm vault edit'"
@@ -533,8 +538,11 @@ cmd_vault() {
   esac
   "${EDITOR:-nano}" "$tmp"
   echo "Cifratura (GPG simmetrico AES256): inserisci la passphrase del vault."
+  local rc=0
   GPG_TTY=$(tty) gpg --quiet --yes --no-symkey-cache --symmetric --cipher-algo AES256 -o "$VAULT.new" "$tmp" &&
-    mv "$VAULT.new" "$VAULT" && chmod 600 "$VAULT" && echo "vault salvato: $VAULT"
+    mv "$VAULT.new" "$VAULT" && chmod 600 "$VAULT" && echo "vault salvato: $VAULT" || rc=$?
+  rxv_shred
+  return "$rc"
 }
 
 case "${1:-}" in
